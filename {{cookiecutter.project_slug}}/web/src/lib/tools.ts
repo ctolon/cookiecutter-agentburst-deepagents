@@ -32,7 +32,7 @@ for (const name of ["ls", "read_file", "glob", "grep"]) TOOLS[name] = { step: "L
 
 export const stepLabel = (tool: string): string | null => (tool in TOOLS ? TOOLS[tool]!.step : "Looking something up");
 
-const show = (v: unknown) => (typeof v === "string" ? v : v === null || v === undefined ? "" : JSON.stringify(v));
+const show = (v: unknown) => (typeof v === "string" ? v : typeof v === "boolean" ? (v ? "Yes" : "No") : v === null || v === undefined ? "" : JSON.stringify(v));
 const readable = (name: string) => name.replaceAll("_", " ").replace(/^./, (c) => c.toUpperCase());
 
 /** Every argument the tool will receive is shown, also ones this page has no words for. */

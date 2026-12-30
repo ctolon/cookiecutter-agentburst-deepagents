@@ -320,10 +320,8 @@ class DeepAgentRuntime:
             trace.report.set(events.put_nowait)
             if guard:
                 guard.report = events.put_nowait
-            #% if cookiecutter.playground
-            if self._s.features.playground:
+            if {% if cookiecutter.playground %}self._s.features.playground or {% endif %}self._s.features.debug:
                 trace.current.set(events.put_nowait)
-            #% endif
             if not decisions and not resume:
                 for i, m in enumerate(run.input):
                     text = await guard.cleaned(m["content"]) if guard and m["role"] != "assistant" else m["content"]
