@@ -64,6 +64,9 @@ class FolderStore(BaseStore):
     async def delete_all(self, namespace: tuple[str, ...]) -> int:
         return await self._files.delete(_owner(namespace))
 
+    async def purge(self, before: datetime) -> int:
+        return await self._files.purge(before)
+
     async def _do(self, op: Op) -> Any:
         if isinstance(op, PutOp):
             owner = _owner(op.namespace)

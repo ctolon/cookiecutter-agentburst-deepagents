@@ -56,6 +56,10 @@ The settings are the frame: an agent can only name what exists there, and only m
 #% endif
 | `subagents`, `max_delegations` | Specialists with their own prompt, tools and context. Their actions need approval too |
 | `general_purpose_subagent` | Adds a copy of the agent for long side tasks |
+| `max_parallel_delegations` | How many subagents work at the same time; `agents.max_parallel_delegations` when empty |
+#% if p.code_interpreter in ["javascript", "both"]
+| `delegation_scripts` | The agent may write a script that starts many subagents, see [how-to/add-a-subagent.md](how-to/add-a-subagent.md#a-team-that-the-agent-puts-together) |
+#% endif
 #% if p.async_subagents
 | `remote_agents` | Agents on other Agent Protocol servers that work in the background (`remote_agents` in the settings) |
 #% endif

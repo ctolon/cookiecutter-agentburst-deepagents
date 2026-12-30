@@ -8,7 +8,7 @@ from typing import Any
 from k8s_agent_sandbox.models import SandboxdInClusterConnectionConfig, SandboxdPodTunnelConnectionConfig
 from k8s_agent_sandbox.sandbox_client import SandboxClient
 
-from agentburst.agent_runtime.sandbox.shell import ShellMachine, limited
+from agentburst.agent_runtime.sandbox.shell import ShellMachine, capped, limited
 from agentburst.config.settings import SandboxSettings
 
 
@@ -49,7 +49,7 @@ class KubernetesSandbox(ShellMachine):
 
     def _run(self, script: str, env: dict[str, str], seconds: int) -> tuple[int, bytes]:
         # Commands start in the root folder of sandboxd, /workspace.
-        command = shlex.join(limited(script, seconds))
+        command = shlex.join(limited(capped(script), seconds))
         try:
             done = self._sandbox.commands.run(command, timeout=seconds + 10, env=env)
         except RuntimeError:  # too much memory ends the whole container; it starts again with its files

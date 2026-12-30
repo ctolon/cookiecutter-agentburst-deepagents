@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 
 from deepagents.backends.protocol import WriteResult
 from deepagents import FilesystemMiddleware, FilesystemPermission, SubAgent
@@ -28,11 +28,19 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, Tool
 #% if cookiecutter.sandbox != "none"
 from agentburst.agent_runtime.commands import refusal
 #% endif
+#% if cookiecutter.code_interpreter in ["javascript", "both"]
+from agentburst.agent_runtime.approvals import LASTING, Approvals
+#% else
 from agentburst.agent_runtime.approvals import Approvals
+#% endif
 from agentburst.agent_runtime.config import AgentConfig
 from agentburst.agent_runtime.context import KNOWLEDGE, NOTES, ContextBuilder, Wanted
 from agentburst.agent_runtime.guardrails import GuardrailMiddleware
 from agentburst.agent_runtime.instructions import Instructions
+from agentburst.agent_runtime.parallel import slot
+#% if cookiecutter.code_interpreter in ["javascript", "both"]
+from agentburst.agent_runtime.parallel import started_subagents
+#% endif
 from agentburst.agent_runtime.plugins import PLUGINS
 #% if cookiecutter.code_interpreter in ["python", "both"]
 from agentburst.agent_runtime.python_code import PythonCode
@@ -85,6 +93,32 @@ class PromptMiddleware(AgentMiddleware[Any, Any, Any]):
         return await handler(request.override(system_message=SystemMessage(text)))
 
 
+class TakeTurns(AgentMiddleware[Any, Any, Any]):
+    """Lets only so many subagents of an answer work at the same time."""
+
+    async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+        if request.tool_call["name"] != "task":
+            return await handler(request)
+        async with slot():
+            return await handler(request)
+
+
+#% if cookiecutter.code_interpreter in ["javascript", "both"]
+class CountDelegations(AgentMiddleware[Any, Any, Any]):
+    """Ends a script that starts too many subagents. It calls them itself, so the limit of the tool `task` does not see them."""
+
+    def __init__(self, most: int) -> None:
+        super().__init__()
+        self._most = most
+
+    async def abefore_agent(self, state: Any, runtime: Any) -> None:
+        if (started := started_subagents.get()) is not None:
+            started.append(1)
+            if len(started) > self._most:
+                raise RuntimeError(f"the limit of {self._most} subagents is reached; go on with what there is")
+
+
+#% endif
 class ContextMiddleware(AgentMiddleware[Any, Any, Any]):
     """Adds the context sources of the agent to the system prompt, after the prompt of the agent. Skills and files of memory follow it."""
 
@@ -124,6 +158,31 @@ class NoteStrangers(AgentMiddleware[Any, Any, Any]):
         if self._approvals.exposes(request.tool_call["name"]):
             await request.runtime.context.exposure.note()
         return await handler(request)
+
+
+def _this_answer(state: Any) -> list[Any]:
+    """What the model said since the user's last message."""
+    messages = state.get("messages", [])
+    start = next((i for i in range(len(messages) - 1, -1, -1) if isinstance(messages[i], HumanMessage)), 0)
+    return [m for m in messages[start:] if isinstance(m, AIMessage)]
+
+
+class ModelCalls(ModelCallLimitMiddleware):
+    """Goes on counting when an answer is taken up again, after an approval, a lost process or a step of its own."""
+
+    async def abefore_model(self, state: Any, runtime: Any) -> Any:
+        seen = max(state.get("run_model_call_count", 0), len(_this_answer(state)))
+        return await super().abefore_model(cast(Any, {**state, "run_model_call_count": seen}), runtime)
+
+
+class ToolCalls(ToolCallLimitMiddleware):
+    """The same for calls of tools."""
+
+    async def aafter_model(self, state: Any, runtime: Any) -> Any:
+        key, counts = self.tool_name or "__all__", state.get("run_tool_call_count", {})
+        earlier = sum(self.tool_name in (None, c["name"]) for m in _this_answer(state)[:-1] for c in m.tool_calls)
+        counts = {**counts, key: max(counts.get(key, 0), earlier)}
+        return await super().aafter_model(cast(Any, {**state, "run_tool_call_count": counts}), runtime)
 
 
 class StopLoopsMiddleware(AgentMiddleware[Any, Any, Any]):
@@ -202,6 +261,13 @@ class Harness:
             self.instructions.check(text)
         if no := self.approvals.refused(c.approvals):
             raise ValidationFailed(no)
+        #% if cookiecutter.code_interpreter in ["javascript", "both"]
+        if c.delegation_scripts:
+            # A script starts them again after a crash, and nobody can be asked in the middle of it.
+            theirs = {t for s in c.subagents for t in s.tools} | (set(c.tools) if c.general_purpose_subagent else set())
+            if no_good := sorted(t for t in theirs if self.approvals.asks(t, own=c.approvals, exposed=True) or self._tools[t].writes or t in LASTING):
+                raise ValidationFailed(f"with delegation_scripts, subagents cannot have tools that write or ask: {', '.join(no_good)}")
+        #% endif
         names = [s.name for s in c.subagents] + ["general-purpose"] * c.general_purpose_subagent
         if len(set(names)) != len(names):
             raise ValidationFailed("subagent names must be unique")
@@ -262,8 +328,8 @@ class Harness:
             *([PromptMiddleware(self.instructions, template)] if self.instructions.is_template(template) else []),
             # read_file cannot be removed. Without files it only reaches the conversation's own scratch space.
             FilesystemMiddleware(backend=backend, tools=file_tools),
-            ModelCallLimitMiddleware(run_limit=c.max_model_calls),
-            ToolCallLimitMiddleware(run_limit=c.max_tool_calls),
+            ModelCalls(run_limit=c.max_model_calls),
+            ToolCalls(run_limit=c.max_tool_calls),
             StopLoopsMiddleware(c.max_same_calls),
         ]
         if self.approvals.watched:
@@ -300,15 +366,23 @@ class Harness:
         if "javascript" in c.code_interpreter:
             from langchain_quickjs import CodeInterpreterMiddleware
 
-            # Code may not call tools or subagents: that would get around the user's approval.
-            stack.append(CodeInterpreterMiddleware(ptc=None, subagents=False, timeout=shared.code_seconds))
+            # Code may not call tools: that would get around the user's approval. With delegation_scripts it may start
+            # subagents, and `check` lets none of those have a tool that needs one.
+            most = c.max_parallel_delegations or shared.max_parallel_delegations or c.max_delegations
+            stack.append(
+                CodeInterpreterMiddleware(
+                    ptc=None, subagents=main and c.delegation_scripts, max_subagent_concurrency=most, timeout=shared.code_seconds
+                )
+            )
+        if c.delegation_scripts and not main:
+            stack.append(CountDelegations(c.max_delegations))
         #% endif
         if c.tool_search:
             stack.append(ToolSearchMiddleware(searchable_tools=self._tool_names(c)))
         if main:
             delegations = {"tool_name": "task", "run_limit": c.max_delegations}
             if c.subagents or c.general_purpose_subagent:
-                stack.append(ToolCallLimitMiddleware(**delegations))  # type: ignore[arg-type]
+                stack += [ToolCalls(**delegations), TakeTurns()]  # type: ignore[arg-type]
             if c.compact_tool:
                 stack.append(create_summarization_tool_middleware(model, backend))
             if c.rubric:
@@ -325,6 +399,12 @@ class Harness:
     # --- subagents ---
 
     def subagents(self, c: AgentConfig, pick: Callable[[list[str]], list[Any]], model: Any, backend: Any) -> list[Any]:
+        #% if cookiecutter.code_interpreter in ["javascript", "both"]
+        if c.delegation_scripts:  # the settings may have changed since `check`
+            given = pick
+            pick = lambda names: given([n for n in names if not self.approvals.asks(n, own=c.approvals)])  # noqa: E731
+
+        #% endif
         out: list[Any] = []
         for s in c.subagents:
             tools = pick(s.tools)

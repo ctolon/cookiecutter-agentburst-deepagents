@@ -6,7 +6,11 @@ from typing import Any
 from daytona import CreateSandboxFromImageParams, CreateSandboxFromSnapshotParams, Daytona, DaytonaConfig
 from langchain_daytona import DaytonaSandbox
 
+from agentburst.agent_runtime.sandbox.shell import Capped
 from agentburst.config.settings import SandboxSettings
+
+
+class Machine(Capped, DaytonaSandbox): ...
 
 
 class DaytonaSandboxes:
@@ -31,7 +35,7 @@ class DaytonaSandboxes:
             else CreateSandboxFromSnapshotParams(**common)
         )
         sandbox = self._client.create(params)
-        return DaytonaSandbox(sandbox=sandbox, timeout=self._s.command_seconds), sandbox
+        return Machine(sandbox=sandbox, timeout=self._s.command_seconds), sandbox
 
     def close(self, handle: Any) -> None:
         self._client.delete(handle)

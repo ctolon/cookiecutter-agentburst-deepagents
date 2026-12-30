@@ -9,6 +9,7 @@ import re
 import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
+from datetime import UTC, datetime
 from typing import Any
 
 from deepagents import (
@@ -30,18 +31,20 @@ from agentburst.agent_runtime import trace
 from agentburst.agent_runtime.approvals import Approvals
 from agentburst.agent_runtime.approvals import CHANGES, SHELL
 from agentburst.agent_runtime.config import AgentConfig, FilePermission
+from agentburst.agent_runtime.budget import budget_of, current_budget
+from agentburst.agent_runtime.parallel import current_slots, slots, started_subagents
 from agentburst.agent_runtime.forwarding import current_run
 from agentburst.agent_runtime.context import ContextBuilder
 from agentburst.agent_runtime.guards import Guards, RunGuard, current_guard
 from agentburst.agent_runtime.harness import MEMORY_FILE, Harness, files_namespace
 from agentburst.agent_runtime.images import Images, current_images, refuse_hidden
-from agentburst.agent_runtime.model import PROVIDER, GuardedChatModel, current_vault
+from agentburst.agent_runtime.model import PROVIDER, GuardedChatModel, current_vault, kept_reasoning
 from agentburst.agent_runtime.tools.base import Registry
 from agentburst.application.ports import Decisions, PendingAction, RunContext, RunEvent, RunProbe
 from agentburst.config.settings import ModelSettings, Settings
-from agentburst.domain.errors import ValidationFailed
-from agentburst.domain.models import ASK_USER, Run
-from agentburst.domain.pii import PiiVault
+from agentburst.domain.errors import QuotaExceeded, ValidationFailed
+from agentburst.domain.models import Run
+from agentburst.domain.pii import Find, PiiVault
 
 # Subagents an agent does not define would inherit every tool without our middleware.
 register_harness_profile(
@@ -90,6 +93,7 @@ class DeepAgentRuntime:
         self._callbacks, self._sandbox = callbacks, sandbox
         self._guards, self._load_image = guards, load_image
         self.mcp: Any = {}  # the MCP servers, for what users do with them
+        self.names: Find | None = None  # looks for names before a text is masked
         self._harness = Harness(settings, tools, context, sandbox, skills)
         self._graphs: OrderedDict[str, Any] = OrderedDict()
 
@@ -167,6 +171,7 @@ class DeepAgentRuntime:
             models=[
                 (build_model(m, config.temperature, thinking), masking and m.is_external, options(m)) for m in chosen
             ],
+            keep_reasoning=[m.keep_reasoning for m in chosen],
             retries=chosen[0].max_retries,
             backoff=self._s.retries.model,
         )
@@ -209,8 +214,8 @@ class DeepAgentRuntime:
         if rules.watched and not ephemeral:  # these ask once the conversation has read text of strangers
             for name in ({n for n in self._tools if rules.asks(n, own=own, exposed=True)} | CHANGES) - asking:
                 interrupt_on[name] = {"allowed_decisions": rules.terms(name)[0], "when": when}
-        if ASK_USER in asking:
-            interrupt_on[ASK_USER] = {"allowed_decisions": ["respond", "reject"]}
+        for name in filter(rules.waits, asking):
+            interrupt_on[name] = {"allowed_decisions": ["respond", "reject"]}
         model, backend, h = self._model(config), self._harness.backend(config), self._harness
         extra: dict[str, Any] = {}
         if config.long_term_memory:
@@ -286,14 +291,17 @@ class DeepAgentRuntime:
         )
         # Not `state.next`: it leaves out a step whose result is stored but not yet part of a checkpoint, which is what
         # a process that dies between the two leaves behind.
-        return RunProbe(True, not state.tasks, pending, output)
+        calls = ", ".join(c["name"] for c in m.tool_calls) if isinstance(m := messages[-1], AIMessage) else ""
+        after = (f"tools: {calls}" if calls else "model") if state.tasks else ""
+        return RunProbe(True, not state.tasks, pending, output, after)
 
     async def execute(
-        self, run: Run, config: dict[str, Any], ctx: RunContext, decisions: Decisions | None, resume: bool
+        self, run: Run, config: dict[str, Any], ctx: RunContext, decisions: Decisions | None, resume: bool, one_step: bool = False
     ) -> AsyncIterator[RunEvent]:
         data: Any
         refuse_hidden(self._s, config.get("model"), run.input)
         guard = RunGuard(self._guards, ctx, config.get("guards", ())) if self._guards else None
+        budget = budget_of(run)
         if decisions:
             asked = {i.id: i.value for i in (await self._graph(config, run.ephemeral).aget_state(self._at(run.thread_id))).interrupts}
             resumed = {
@@ -313,10 +321,14 @@ class DeepAgentRuntime:
         events: asyncio.Queue[RunEvent | None] = asyncio.Queue()
 
         async def work() -> None:
-            current_vault.set(PiiVault())
+            current_vault.set(PiiVault(self.names))
             current_images.set(Images(lambda id: self._load_image(run.user_id, id), self._s))
             current_run.set(ctx)
             current_guard.set(guard)
+            current_budget.set(budget)
+            current_slots.set(slots(config.get("max_parallel_delegations") or self._s.agents.max_parallel_delegations))
+            kept_reasoning.set({})
+            started_subagents.set([])
             trace.report.set(events.put_nowait)
             if guard:
                 guard.report = events.put_nowait
@@ -329,6 +341,7 @@ class DeepAgentRuntime:
             stream = self._graph(config, run.ephemeral).astream(
                 data, options, context=ctx, stream_mode=["messages", "updates"], subgraphs=True, version="v2",
                 durability="sync",  # a step is saved before the next begins, so a crash never forgets a tool call
+                interrupt_after=["model", "tools"] if one_step else None,
             )  # fmt: skip
             async for part in stream:
                 for event in self._events(part):
@@ -339,7 +352,12 @@ class DeepAgentRuntime:
         try:
             while (event := await events.get()) is not None:
                 yield event
-            await task
+            try:
+                await task
+            except Exception:
+                if budget and budget.spent:  # the framework may have wrapped it in an error of its own
+                    raise QuotaExceeded("the token limit of this answer is reached") from None
+                raise
         finally:
             task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -481,6 +499,18 @@ class DeepAgentRuntime:
         """The user's persistent files, by path."""
         found = await self._store.asearch(files_namespace(user_id), limit=1000)
         return {f"/memories{x.key}": _content(x.value.get("content")) for x in found}
+
+    async def purge_files(self, before: datetime) -> int:
+        if isinstance(self._store, FolderStore):
+            return await self._store.purge(before)
+        old, offset = list[tuple[tuple[str, ...], str]](), 0
+        while found := await self._store.asearch(("files",), limit=100, offset=offset):
+            # SQLite gives its times without a zone; they are UTC
+            old += [(x.namespace, x.key) for x in found if (x.updated_at if x.updated_at.tzinfo else x.updated_at.replace(tzinfo=UTC)) < before]
+            offset += len(found)
+        for namespace, key in old:
+            await self._store.adelete(namespace, key)
+        return len(old)
 
     async def delete_files(self, user_id: str) -> int:
         if isinstance(self._store, FolderStore):  # also what can no longer be decrypted

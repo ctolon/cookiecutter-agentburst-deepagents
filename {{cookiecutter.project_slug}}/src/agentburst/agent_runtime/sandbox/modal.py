@@ -5,7 +5,11 @@ from typing import Any
 import modal
 from langchain_modal import ModalSandbox
 
+from agentburst.agent_runtime.sandbox.shell import Capped
 from agentburst.config.settings import SandboxSettings
+
+
+class Machine(Capped, ModalSandbox): ...
 
 
 class ModalSandboxes:
@@ -25,7 +29,7 @@ class ModalSandboxes:
             memory=s.memory_mb,
             block_network=not s.network,
         )
-        return ModalSandbox(sandbox=sandbox), sandbox
+        return Machine(sandbox=sandbox), sandbox
 
     def close(self, handle: Any) -> None:
         handle.terminate()

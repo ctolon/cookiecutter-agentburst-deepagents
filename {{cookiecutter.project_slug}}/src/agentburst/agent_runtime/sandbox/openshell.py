@@ -8,7 +8,7 @@ import grpc
 from openshell import SandboxClient, TlsConfig
 from openshell._proto import openshell_pb2, sandbox_pb2
 
-from agentburst.agent_runtime.sandbox.shell import IMAGE, ShellMachine
+from agentburst.agent_runtime.sandbox.shell import IMAGE, ShellMachine, capped
 from agentburst.config.settings import SandboxSettings
 
 SPACE = "default"  # OpenShell's word for a group of sandboxes
@@ -103,7 +103,7 @@ class OpenShellSandbox(ShellMachine):
 
     def _run(self, script: str, env: dict[str, str], seconds: int) -> tuple[int, bytes]:
         # The script may have line breaks, so it arrives as input.
-        given = "".join(f"{k}={shlex.quote(v)}\n" for k, v in env.items()) + script
+        given = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env.items()) + capped(script)
         command = ["sh", "-c", LIMITED, "sh", str(seconds)]
         done = self._client.exec(
             self._name, command, workspace=SPACE, stdin=given.encode(), timeout_seconds=seconds + 10

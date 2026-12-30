@@ -11,7 +11,7 @@ import base64
 import asyncio
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextvars import ContextVar
 from typing import Any
 
@@ -21,6 +21,7 @@ from langchain_core.outputs import ChatGeneration, ChatGenerationChunk, ChatResu
 from langchain_core.runnables import RunnableBinding
 
 from agentburst.config.settings import Backoff
+from agentburst.agent_runtime.budget import current_budget
 from agentburst.agent_runtime.guards import StreamGuard, current_guard
 from agentburst.agent_runtime import trace
 from agentburst.agent_runtime.images import Shown, current_images
@@ -42,9 +43,13 @@ def _tool_name(tool: Any) -> str:
 
 PROVIDER = "agentburst"
 current_vault: ContextVar[PiiVault | None] = ContextVar("current_vault", default=None)
+REASONING = ("thinking", "redacted_thinking", "reasoning", "reasoning_content")
+kept_reasoning: ContextVar[dict[tuple[str, str], list[Any]] | None] = ContextVar("kept_reasoning", default=None)
+"""What a model thought before a tool call, as its provider sent it, by model and call. Only for the answer being written: a
+model writes masked text, so this holds nothing that it may not see, but no other model may get it."""
 
 
-def _outgoing(message: BaseMessage, vault: PiiVault | None) -> BaseMessage:
+def _outgoing(message: BaseMessage, vault: PiiVault | None, thoughts: Mapping[tuple[str, str], list[Any]] | None = None, model: str = "") -> BaseMessage:
     fix = vault.mask if vault else str
     if isinstance(message, AIMessage):
         # Rebuilt from text and tool calls only: provider-specific blocks would leak the originals and
@@ -55,7 +60,11 @@ def _outgoing(message: BaseMessage, vault: PiiVault | None) -> BaseMessage:
         ]
         # A call the model wrote wrongly was answered with an error, and providers refuse an answer without its call.
         calls += [{"name": c["name"] or "unknown", "args": {}, "id": c["id"], "type": "tool_call"} for c in message.invalid_tool_calls if c["id"]]
-        return AIMessage(fix(str(message.text)), tool_calls=calls, id=message.id)
+        text = fix(str(message.text))
+        if thoughts and (before := [t for c in message.tool_calls for t in thoughts.get((model, c["id"] or ""), [])]):
+            said = [*before, *([{"type": "text", "text": text}] if text else [])]
+            return AIMessage(said, tool_calls=calls, id=message.id)  # type: ignore[arg-type]
+        return AIMessage(text, tool_calls=calls, id=message.id)
     if not vault:
         return message
     content = message.content
@@ -70,6 +79,18 @@ def _outgoing(message: BaseMessage, vault: PiiVault | None) -> BaseMessage:
         for b in content
     ]
     return message.model_copy(update={"content": blocks})
+
+
+class _Listening(PiiVault):
+    """Notes which texts would be masked, so that names can be looked for in them first."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.heard: list[str] = []
+
+    def mask(self, text: str) -> str:
+        self.heard.append(text)
+        return text
 
 
 def _with_images(message: BaseMessage, shown: Shown) -> BaseMessage:
@@ -144,6 +165,8 @@ def _broken(e: Exception) -> bool:
 class GuardedChatModel(BaseChatModel):
     models: list[tuple[BaseChatModel, bool, dict[str, Any]]]
     """Models in order of preference, each with whether its input must be masked and extra request options."""
+    keep_reasoning: Sequence[bool] = ()
+    """For each of them, whether it gets its own thinking back."""
     retries: int = 0
     backoff: Backoff = Backoff(first_seconds=0.5, max_seconds=8)
 
@@ -197,18 +220,30 @@ class GuardedChatModel(BaseChatModel):
     ) -> AsyncIterator[ChatGenerationChunk]:
         refs = [ref for m in messages for ref in m.additional_kwargs.get("images", [])]
         position = tries = 0
+        budget = current_budget.get()
         while True:
             model, mask, options = self.models[position]
             vault = (current_vault.get() or PiiVault()) if mask else None
+            if vault:
+                listening = _Listening()
+                for m in messages:
+                    _outgoing(m, listening)
+                await vault.learn(listening.heard)
             unmasker = _Unmasker(vault) if vault else None
             guard = run_guard.stream() if (run_guard := current_guard.get()) else None
             started, call = False, None
             try:
                 images = current_images.get()
                 shown = await images.shown(refs, mask) if images and refs else {}
-                outgoing = [_with_images(_outgoing(m, vault), shown) for m in messages]
+                name = str(getattr(model, "model_name", None) or getattr(model, "model", None) or model._llm_type)
+                keep = kept_reasoning.get() if self.keep_reasoning and self.keep_reasoning[position] else None
+                whole: AIMessageChunk | None = None
+                outgoing = [_with_images(_outgoing(m, vault, keep, name), shown) for m in messages]
+                if budget:
+                    tools = [f"{_tool_name(t)}{getattr(t, 'description', '')}{getattr(t, 'args', t)}" for t in kwargs.get("guarded_tools", [])]
+                    budget.ask([*(_readable(m) for m in outgoing), *tools])
                 call = trace.ModelCall(
-                    str(getattr(model, "model_name", None) or getattr(model, "model", None) or model._llm_type),
+                    name,
                     lambda sent=outgoing: ((_ROLES.get(m.type, m.type), _readable(m)) for m in sent),
                     lambda: [_tool_name(t) for t in kwargs.get("guarded_tools", [])],
                     mask,
@@ -219,6 +254,10 @@ class GuardedChatModel(BaseChatModel):
                     message = chunk.message
                     if not isinstance(message, AIMessageChunk):
                         continue
+                    if keep is not None:
+                        whole = message if whole is None else whole + message  # type: ignore[assignment]
+                    if budget:
+                        budget.wrote(_thought(message) + str(message.text) + "".join(c["args"] or "" for c in message.tool_call_chunks))
                     if text := _thought(message):
                         call.thought(thoughts.feed(text) if thoughts else text)
                     if u := message.usage_metadata:
@@ -237,6 +276,10 @@ class GuardedChatModel(BaseChatModel):
                 if guard and (last := await guard.flush()):
                     yield ChatGenerationChunk(message=AIMessageChunk(content=last))
                 call.finished(*used)
+                if keep is not None and whole and whole.tool_calls and isinstance(whole.content, list):
+                    keep[name, whole.tool_calls[0]["id"] or ""] = [b for b in whole.content if isinstance(b, dict) and b.get("type") in REASONING]
+                if budget:
+                    budget.done(*used)
                 return
             except Exception as e:
                 if call:

@@ -5,7 +5,11 @@ from typing import Any
 from e2b import Sandbox
 from langchain_e2b import E2BSandbox
 
+from agentburst.agent_runtime.sandbox.shell import Capped
 from agentburst.config.settings import SandboxSettings
+
+
+class Machine(Capped, E2BSandbox): ...
 
 
 class E2BSandboxes:
@@ -24,7 +28,7 @@ class E2BSandboxes:
             api_key=key,
             **own,
         )
-        return E2BSandbox(sandbox=sandbox, timeout=self._s.command_seconds), sandbox
+        return Machine(sandbox=sandbox, timeout=self._s.command_seconds), sandbox
 
     def close(self, handle: Any) -> None:
         handle.kill()
