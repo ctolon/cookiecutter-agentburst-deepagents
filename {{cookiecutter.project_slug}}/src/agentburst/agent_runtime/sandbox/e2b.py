@@ -28,7 +28,9 @@ class E2BSandboxes:
             api_key=key,
             **own,
         )
-        return Machine(sandbox=sandbox, timeout=self._s.command_seconds), sandbox
+        machine = Machine(sandbox=sandbox, timeout=self._s.command_seconds)
+        machine.most = self._s.max_transfer_mb * 2**20
+        return machine, sandbox
 
     def close(self, handle: Any) -> None:
         handle.kill()

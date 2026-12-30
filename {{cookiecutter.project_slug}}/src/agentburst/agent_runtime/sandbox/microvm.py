@@ -9,7 +9,7 @@ from typing import Any
 
 import boxlite
 
-from agentburst.agent_runtime.sandbox.shell import IMAGE, MAX_OUTPUT, WORKDIR, ShellMachine, limited
+from agentburst.agent_runtime.sandbox.shell import IMAGE, ShellMachine, limited
 from agentburst.config.settings import SandboxSettings
 
 
@@ -59,7 +59,7 @@ class MicroVmSandboxes:
         box = await self._runtime.create(options, name=name)
         self._ends[name] = time.monotonic() + s.lifetime_seconds
         await box.start()
-        await (await box.exec("mkdir", ["-p", WORKDIR])).wait()
+        await (await box.exec("mkdir", ["-p", s.work_dir, s.temp_dir])).wait()
         return MicroVm(self, box, name, s), name
 
     async def _remove(self, name: str) -> None:
@@ -73,7 +73,7 @@ class MicroVmSandboxes:
 
 class MicroVm(ShellMachine):
     def __init__(self, owner: MicroVmSandboxes, box: Any, name: str, settings: SandboxSettings) -> None:
-        super().__init__(name, settings.command_seconds)
+        super().__init__(name, settings)
         self._owner, self._box = owner, box
 
     def _run(self, script: str, env: dict[str, str], seconds: int) -> tuple[int, bytes]:
@@ -81,13 +81,13 @@ class MicroVm(ShellMachine):
 
     async def _exec(self, script: str, env: dict[str, str], seconds: int) -> tuple[int, bytes]:
         program, *arguments = limited(script, seconds)
-        given = [("HOME", WORKDIR), *env.items()]
-        running = await self._box.exec(program, arguments, env=given, cwd=WORKDIR)
+        given = [*self._s.variables.items(), *env.items()]
+        running = await self._box.exec(program, arguments, env=given, cwd=self._s.work_dir)
 
         async def read(stream: Any) -> str:
             kept, size = [], 0
             async for piece in stream:
-                if size <= 2 * MAX_OUTPUT:
+                if size <= 2 * self._s.max_output:
                     kept.append(piece)
                     size += len(piece)
             return "".join(kept)

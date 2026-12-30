@@ -94,7 +94,7 @@ class DeepAgentRuntime:
         self._guards, self._load_image = guards, load_image
         self.mcp: Any = {}  # the MCP servers, for what users do with them
         self.names: Find | None = None  # looks for names before a text is masked
-        self._harness = Harness(settings, tools, context, sandbox, skills)
+        self._harness = Harness(settings, tools, self._model, context, sandbox, skills)
         self._graphs: OrderedDict[str, Any] = OrderedDict()
 
     @property
@@ -134,7 +134,7 @@ class DeepAgentRuntime:
         parts = h.middleware(c, self._model(c), h.backend(c), template="")
         return {
             "model": c.model or self._s.llm.default,
-            "tools": [n for n in c.tools if n in self._tools],
+            "tools": self._tools.named(c.tools),
             "subagents": [s.name for s in c.subagents] + ["general-purpose"] * c.general_purpose_subagent,
             #% if cookiecutter.skills
             "skills": c.skills,
@@ -195,8 +195,8 @@ class DeepAgentRuntime:
             # switched off since the agent was saved is left out as well.
             return [
                 self._tools[n].tool
-                for n in names
-                if n in self._tools and not (ephemeral and rules.asks(n, own=own, exposed=reads_strangers))
+                for n in self._tools.named(names)
+                if not (ephemeral and rules.asks(n, own=own, exposed=reads_strangers))
             ]
 
         # An exact name in the rules may be another tool of deepagents.

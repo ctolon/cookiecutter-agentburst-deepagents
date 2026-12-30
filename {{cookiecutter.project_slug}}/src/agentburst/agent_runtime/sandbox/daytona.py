@@ -35,7 +35,9 @@ class DaytonaSandboxes:
             else CreateSandboxFromSnapshotParams(**common)
         )
         sandbox = self._client.create(params)
-        return Machine(sandbox=sandbox, timeout=self._s.command_seconds), sandbox
+        machine = Machine(sandbox=sandbox, timeout=self._s.command_seconds)
+        machine.most = self._s.max_transfer_mb * 2**20
+        return machine, sandbox
 
     def close(self, handle: Any) -> None:
         self._client.delete(handle)

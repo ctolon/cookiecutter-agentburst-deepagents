@@ -21,4 +21,7 @@ class OpenAIEmbedder:
         )
 
     async def embed(self, texts: list[str], query: bool = False) -> list[list[float]]:
-        return await self._client.aembed_documents(outgoing(self._s, texts, query))
+        sent, out = outgoing(self._s, texts, query), list[list[float]]()
+        for i in range(0, len(sent), self._s.batch):
+            out += await self._client.aembed_documents(sent[i : i + self._s.batch])
+        return out

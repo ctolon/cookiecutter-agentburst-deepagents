@@ -11,10 +11,8 @@ from opensandbox.models.sandboxes import NetworkPolicy, NetworkRule, SandboxFilt
 from opensandbox.sync.manager import SandboxManagerSync
 from opensandbox.sync.sandbox import SandboxSync
 
-from agentburst.agent_runtime.sandbox.shell import IMAGE, WORKDIR, ShellMachine, capped, limited
+from agentburst.agent_runtime.sandbox.shell import IMAGE, ShellMachine, capped, limited
 from agentburst.config.settings import SandboxSettings
-
-USER = 10001
 
 
 class OpenSandboxes:
@@ -55,7 +53,7 @@ class OpenSandboxes:
             network_policy=None if s.network and not rules else closed,
             connection_config=self._connection,
         )
-        sandbox.commands.run(f"mkdir -p {WORKDIR} && chown {USER} {WORKDIR}")
+        sandbox.commands.run(f"mkdir -p {s.work_dir} {s.temp_dir} && chown {s.policy.user} {s.work_dir} && chmod 1777 {s.temp_dir}")
         return sandbox
 
     def close(self, handle: Any) -> None:
@@ -64,12 +62,13 @@ class OpenSandboxes:
 
 class OpenSandbox(ShellMachine):
     def __init__(self, sandbox: SandboxSync, settings: SandboxSettings) -> None:
-        super().__init__(sandbox.id, settings.command_seconds)
+        super().__init__(sandbox.id, settings)
         self._sandbox = sandbox
 
     def _run(self, script: str, env: dict[str, str], seconds: int) -> tuple[int, bytes]:
-        options = RunCommandOpts(working_directory=WORKDIR, envs={"HOME": WORKDIR, **env}, uid=USER, gid=USER)
-        done = self._sandbox.commands.run(shlex.join(limited(capped(script), seconds)), opts=options)
+        user, _, group = self._s.policy.user.partition(":")
+        options = RunCommandOpts(working_directory=self._s.work_dir, envs={**self._s.variables, **env}, uid=int(user), gid=int(group or user))
+        done = self._sandbox.commands.run(shlex.join(limited(capped(script, self._most), seconds)), opts=options)
         output = "".join(m.text for m in [*done.logs.stdout, *done.logs.stderr])
         code = 1 if done.exit_code is None else done.exit_code
         return 137 if code < 0 else code, output.encode()  # below zero: ended by a signal

@@ -20,7 +20,8 @@ from tests.integration.test_runs import resume
 
 GIVEN = json.loads(os.environ.get("SANDBOX_TEST") or '{"provider": "docker"}')
 KIND = GIVEN["provider"]
-HOME = "/sandbox" if KIND == "openshell" else "/workspace"
+HOME = "/sandbox" if KIND == "openshell" else GIVEN.get("work_dir", "/workspace")
+SKILLS_AT = SandboxSettings.model_validate(GIVEN).skills_at
 USER = {"openshell": "1000", "microvm": "0", "microsandbox": "0"}.get(KIND, "10001")
 
 pytestmark = [
@@ -97,11 +98,11 @@ def test_conversations_are_separate_and_survive_another_process(sandbox: Any) ->
 #% if cookiecutter.skills
 def test_scripts_of_skills_run(sandbox: Any) -> None:
     view = sandbox.with_skills([SKILLS / "example-report"])
-    script = "python3 /tmp/skills/example-report/scripts/check_report.py"
+    script = f"python3 {SKILLS_AT}/example-report/scripts/check_report.py"
     done = view.execute(f"printf '# Done\\n- a\\n' > r.md && {script} r.md")
     assert (done.exit_code, done.output.strip()) == (0, "ok"), done.output
     sandbox.thread["thread_id"] = new_id()
-    assert sandbox.execute("ls /tmp/skills").exit_code != 0  # an agent without the skill
+    assert sandbox.execute(f"ls {SKILLS_AT}").exit_code != 0  # an agent without the skill
 
 
 #% endif

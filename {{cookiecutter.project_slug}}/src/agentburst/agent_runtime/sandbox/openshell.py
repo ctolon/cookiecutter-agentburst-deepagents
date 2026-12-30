@@ -98,12 +98,12 @@ class OpenShellSandboxes:
 
 class OpenShellSandbox(ShellMachine):
     def __init__(self, client: SandboxClient, name: str, settings: SandboxSettings) -> None:
-        super().__init__(name, settings.command_seconds)
+        super().__init__(name, settings)
         self._client = client
 
     def _run(self, script: str, env: dict[str, str], seconds: int) -> tuple[int, bytes]:
         # The script may have line breaks, so it arrives as input.
-        given = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env.items()) + capped(script)
+        given = "".join(f"export {k}={shlex.quote(v)}\n" for k, v in env.items()) + capped(script, self._most)
         command = ["sh", "-c", LIMITED, "sh", str(seconds)]
         done = self._client.exec(
             self._name, command, workspace=SPACE, stdin=given.encode(), timeout_seconds=seconds + 10

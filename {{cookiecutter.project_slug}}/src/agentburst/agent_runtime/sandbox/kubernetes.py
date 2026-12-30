@@ -44,12 +44,12 @@ class KubernetesSandboxes:
 
 class KubernetesSandbox(ShellMachine):
     def __init__(self, sandbox: Any, claim: str, settings: SandboxSettings) -> None:
-        super().__init__(claim, settings.command_seconds)
+        super().__init__(claim, settings)
         self._sandbox = sandbox
 
     def _run(self, script: str, env: dict[str, str], seconds: int) -> tuple[int, bytes]:
         # Commands start in the root folder of sandboxd, /workspace.
-        command = shlex.join(limited(capped(script), seconds))
+        command = shlex.join(limited(capped(script, self._most), seconds))
         try:
             done = self._sandbox.commands.run(command, timeout=seconds + 10, env=env)
         except RuntimeError:  # too much memory ends the whole container; it starts again with its files

@@ -13,7 +13,12 @@ from deepagents import AsyncSubAgent
 #% endif
 from deepagents.backends import CompositeBackend, FilesystemBackend, StateBackend, StoreBackend
 from deepagents.middleware.rubric import RubricMiddleware
-from deepagents.middleware.summarization import SummarizationMiddleware, create_summarization_tool_middleware
+from deepagents.middleware.summarization import (
+    SummarizationMiddleware,
+    SummarizationToolMiddleware,
+    compute_summarization_defaults,
+    create_summarization_tool_middleware,
+)
 from langchain.agents.middleware import (
     AgentMiddleware,
     ClearToolUsesEdit,
@@ -46,7 +51,6 @@ from agentburst.agent_runtime.plugins import PLUGINS
 from agentburst.agent_runtime.python_code import PythonCode
 #% endif
 #% if cookiecutter.skills and cookiecutter.sandbox != "none"
-from agentburst.agent_runtime.sandbox.base import SKILLS_AT
 #% endif
 from agentburst.agent_runtime.tools.base import Registry, retried, to_json
 from agentburst.config.settings import Backoff, Settings
@@ -59,7 +63,7 @@ WRITE_TOOLS = ["write_file", "edit_file", "delete"]
 SAME_CALL = "You already made this call several times with the same arguments. Change your approach, or tell the user what is blocking you."
 
 #% if cookiecutter.skills and cookiecutter.sandbox != "none"
-SKILL_FILES = f"- The files of your skills are also in the sandbox, in {SKILLS_AT}/<skill>/. Run their scripts from there.\n"
+SKILL_FILES = "- The files of your skills are also in the sandbox, in %s/<skill>/. Run their scripts from there.\n"
 
 #% endif
 
@@ -222,9 +226,9 @@ class CommandRulesMiddleware(AgentMiddleware[Any, Any, Any]):
 #% endif
 class Harness:
     def __init__(
-        self, settings: Settings, tools: Registry, context: ContextBuilder, sandbox: Any = None, skills: Any = None
+        self, settings: Settings, tools: Registry, model: Callable[[AgentConfig, str], Any], context: ContextBuilder, sandbox: Any = None, skills: Any = None
     ) -> None:
-        self._s, self._tools, self.context = settings, tools, context
+        self._s, self._tools, self._model, self.context = settings, tools, model, context
         self._sandbox, self._library = sandbox, skills
         self.approvals = Approvals(settings.features.hitl, settings.hitl, tools)
         self.instructions = Instructions(settings.agents)
@@ -237,7 +241,7 @@ class Harness:
     def check(self, c: AgentConfig) -> None:
         """Refuse names that do not exist here, with the ones that do."""
         used = {t for ts in [c.tools, *(s.tools for s in c.subagents)] for t in ts}
-        models = {x for x in [c.model, *c.fallback_models, *(s.model for s in c.subagents)] if x}
+        models = {x for x in [c.model, c.summary_model, *c.fallback_models, *(s.model for s in c.subagents)] if x}
         known: list[tuple[str, set[str], Any]] = [
             ("tools", used, self._tools),
             ("models", models, self._s.llm.models),
@@ -308,9 +312,8 @@ class Harness:
 
     #% endif
     #% if cookiecutter.skills and cookiecutter.sandbox != "none"
-    @staticmethod
-    def skill_files(c: AgentConfig, skills: list[str]) -> str:
-        return SKILL_FILES if c.sandbox and skills else ""
+    def skill_files(self, c: AgentConfig, skills: list[str]) -> str:
+        return SKILL_FILES % self._s.sandbox.skills_at if c.sandbox and skills else ""
 
     #% endif
     # --- middleware ---
@@ -323,7 +326,6 @@ class Harness:
             file_tools = [*READ_TOOLS, *WRITE_TOOLS, "execute"]
         #% endif
         shared = self._s.agents
-        own: dict[str, Any] = {"summary_prompt": shared.summary_prompt} if shared.summary_prompt else {}
         stack: list[Any] = [
             *([PromptMiddleware(self.instructions, template)] if self.instructions.is_template(template) else []),
             # read_file cannot be removed. Without files it only reaches the conversation's own scratch space.
@@ -340,16 +342,9 @@ class Harness:
         #% endif
         if told := [*c.context, *([NOTES] if self._s.features.memory else []), *([KNOWLEDGE] if c.knowledge_base_ids else [])]:
             stack.append(ContextMiddleware(self.context, told))
-        if c.summarize_at_tokens:
-            stack.append(
-                SummarizationMiddleware(
-                    model,
-                    backend=backend,
-                    trigger=("tokens", c.summarize_at_tokens),
-                    keep=("messages", shared.keep_messages),
-                    **own,
-                )
-            )
+        summarize = self._summaries(c, model, backend)
+        if summarize:
+            stack.append(summarize)
         if c.clear_tool_results_at_tokens:
             edit = ClearToolUsesEdit(trigger=c.clear_tool_results_at_tokens, keep=shared.keep_tool_results)
             stack.append(ContextEditingMiddleware(edits=[edit]))
@@ -360,7 +355,7 @@ class Harness:
             stack.append(TodoListMiddleware())
         #% if cookiecutter.code_interpreter in ["python", "both"]
         if "python" in c.code_interpreter:
-            stack.append(PythonCode(shared.code_seconds))
+            stack.append(PythonCode(shared))
         #% endif
         #% if cookiecutter.code_interpreter in ["javascript", "both"]
         if "javascript" in c.code_interpreter:
@@ -371,7 +366,8 @@ class Harness:
             most = c.max_parallel_delegations or shared.max_parallel_delegations or c.max_delegations
             stack.append(
                 CodeInterpreterMiddleware(
-                    ptc=None, subagents=main and c.delegation_scripts, max_subagent_concurrency=most, timeout=shared.code_seconds
+                    ptc=None, subagents=main and c.delegation_scripts, max_subagent_concurrency=most,
+                    timeout=shared.code_seconds, memory_limit=shared.code_memory_mb * 2**20, max_result_chars=shared.code_output
                 )
             )
         if c.delegation_scripts and not main:
@@ -384,7 +380,8 @@ class Harness:
             if c.subagents or c.general_purpose_subagent:
                 stack += [ToolCalls(**delegations), TakeTurns()]  # type: ignore[arg-type]
             if c.compact_tool:
-                stack.append(create_summarization_tool_middleware(model, backend))
+                asked = SummarizationToolMiddleware(summarize) if summarize else create_summarization_tool_middleware(model, backend)
+                stack.append(asked)
             if c.rubric:
                 stack.append(RubricMiddleware(model=model, max_iterations=c.max_revisions))
         stack += [PLUGINS[name]() for name in c.plugins]
@@ -393,8 +390,28 @@ class Harness:
             stack.append(GuardrailMiddleware())
         return stack
 
+    def _summaries(self, c: AgentConfig, model: Any, backend: Any) -> Any:
+        """None leaves it to deepagents, which knows the context of many models."""
+        shared = self._s.agents
+        at = c.summarize_at_tokens or shared.summarize_at_tokens
+        cheaper = c.summary_model or shared.summary_model
+        said = shared.summary_prompt or shared.keep_tokens or shared.keep_percent or "keep_messages" in shared.model_fields_set
+        if not (at or cheaper or said):
+            return None
+        trigger: Any = ("tokens", at) if at else compute_summarization_defaults(model)["trigger"]
+        keep: Any = ("messages", shared.keep_messages)
+        if shared.keep_tokens:
+            keep = ("tokens", shared.keep_tokens)
+        elif shared.keep_percent:
+            unit, length = trigger
+            keep = (unit, type(length)(length * shared.keep_percent / 100))
+        own: dict[str, Any] = {"summary_prompt": shared.summary_prompt} if shared.summary_prompt else {}
+        if cheaper:
+            own["summarizer"] = self._model(c, cheaper)
+        return SummarizationMiddleware(model, backend=backend, trigger=trigger, keep=keep, **own)
+
     def _tool_names(self, c: AgentConfig) -> list[str]:
-        return [n for n in c.tools if n in self._tools]
+        return self._tools.named(c.tools)
 
     # --- subagents ---
 

@@ -29,7 +29,9 @@ class ModalSandboxes:
             memory=s.memory_mb,
             block_network=not s.network,
         )
-        return Machine(sandbox=sandbox), sandbox
+        machine = Machine(sandbox=sandbox)
+        machine.most = s.max_transfer_mb * 2**20
+        return machine, sandbox
 
     def close(self, handle: Any) -> None:
         handle.terminate()

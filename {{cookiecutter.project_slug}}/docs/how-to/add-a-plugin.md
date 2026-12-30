@@ -16,6 +16,11 @@ flowchart LR
 A plugin is a LangChain `AgentMiddleware` in `src/agentburst/agent_runtime/plugins.py`, registered by name:
 
 ```python
+from datetime import UTC, datetime
+
+from langchain_core.messages import ToolMessage
+
+
 @plugin("office_hours_only")
 class OfficeHoursOnly(AgentMiddleware[Any, Any, Any]):
     """No messages at night."""

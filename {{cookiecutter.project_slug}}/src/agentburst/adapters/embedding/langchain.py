@@ -19,7 +19,12 @@ class LangChainEmbedder:
 
     async def embed(self, texts: list[str], query: bool = False) -> list[list[float]]:
         sent = outgoing(self._s, texts, query)
-        return [await self._client.aembed_query(t) for t in sent] if query else await self._client.aembed_documents(sent)
+        if query:
+            return [await self._client.aembed_query(t) for t in sent]
+        out: list[list[float]] = []
+        for i in range(0, len(sent), self._s.batch):
+            out += await self._client.aembed_documents(sent[i : i + self._s.batch])
+        return out
 
 
 def _client(s: EmbeddingSettings) -> Embeddings:

@@ -62,12 +62,12 @@ PROVIDERS = {
 
 GONE = "The sandbox ended, and its files are gone with it. The next command starts a new one."
 KEEPING = ("docker", "pod")  # providers whose machines can leave their files behind
-SKILLS_AT = "/tmp/skills"  # noqa: S108 - inside the sandbox, where every provider has it
+PLACED = ("docker", "pod", "opensandbox", "microsandbox", "microvm")  # providers whose folders this process chooses
 
 
-def skill_files(folder: Path) -> list[tuple[str, bytes]]:
+def skill_files(folder: Path, at: str) -> list[tuple[str, bytes]]:
     files = [f for f in sorted(folder.rglob("*")) if f.is_file() and "__pycache__" not in f.parts]
-    return [(f"{SKILLS_AT}/{folder.name}/{f.relative_to(folder).as_posix()}", f.read_bytes()) for f in files]
+    return [(f"{at}/{folder.name}/{f.relative_to(folder).as_posix()}", f.read_bytes()) for f in files]
 
 
 def with_headers(command: str, names: dict[str, str]) -> str:
@@ -114,6 +114,8 @@ class ThreadSandbox(BaseSandbox):
             raise RuntimeError(f"sandbox provider '{settings.provider}' is not part of this project")
         if settings.keep == "persistent" and settings.provider not in KEEPING:
             raise RuntimeError(f"sandbox.keep: persistent works with {' and '.join(KEEPING)}, not with {settings.provider}")
+        if settings.provider not in PLACED and not settings.usual_folders:
+            raise RuntimeError(f"sandbox.work_dir and temp_dir cannot be chosen for {settings.provider}, only for {', '.join(PLACED)}")
         if using is None:
             provider_class(settings.provider)  # a missing package is found when the application starts
         # Created on first use: some clients refuse to exist without a key, and most conversations need none.
@@ -162,7 +164,7 @@ class ThreadSandbox(BaseSandbox):
     def _give_skills(self, machine: Any, given: set[str]) -> None:
         for folder in self._skills:
             if str(folder) not in given:  # new files of a skill come from another folder
-                failed = [f.path for f in machine.upload_files(skill_files(folder)) if f.error]
+                failed = [f.path for f in machine.upload_files(skill_files(folder, self._s.skills_at)) if f.error]
                 if failed:
                     raise RuntimeError(f"could not copy {', '.join(failed)}")
                 given.add(str(folder))

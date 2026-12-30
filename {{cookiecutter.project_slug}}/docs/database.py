@@ -225,7 +225,7 @@ ABOUT: dict[str, dict[str, tuple[str, dict[str, str]]]] = {
                 "knowledge_base_id": "The knowledge base, a row of `knowledge_bases`",
                 "document_id": "The document",
                 "position": "Place in the document",
-                "source": "Heading or page, for people",
+                "source": "File name, page and headings, for people",
                 "text": "The passage",
                 "words": "Its words, prepared for the search in the language of `knowledge.language`",
             },

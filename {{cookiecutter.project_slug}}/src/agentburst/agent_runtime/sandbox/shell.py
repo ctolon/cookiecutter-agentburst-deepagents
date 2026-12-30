@@ -11,10 +11,9 @@ from typing import Any
 from deepagents.backends.protocol import ExecuteResponse, FileDownloadResponse, FileUploadResponse
 from deepagents.backends.sandbox import BaseSandbox
 
+from agentburst.config.settings import SandboxSettings
+
 IMAGE = "python:3.14-slim"
-WORKDIR = "/workspace"
-MAX_OUTPUT = 200_000
-MOST = 64 * 2**20  # what one command may send back, also as the content of a file
 CHUNK = 90_000  # base64 characters per command; one argument may have at most 128 KiB
 
 
@@ -27,31 +26,38 @@ def limited(script: str, seconds: int) -> list[str]:
 CAPPED = (
     "exec 5>&1; code=$( ( ( (sh -c \"$1\" 3>&- 4>&- 5>&-; echo $? >&4) 2>&3 | (head -c MOST >&5; cat >/dev/null) ) "
     "3>&1 4>&6 5>&5 | (head -c MOST >&2; cat >/dev/null) ) 6>&1); exit $code"
-).replace("MOST", str(MOST))
+)
 
 
-def capped(script: str) -> str:
-    """The same script, but the machine itself drops what comes after `MOST`. For providers that collect all output first."""
-    return shlex.join(["sh", "-c", CAPPED, "sh", script])
+def capped(script: str, most: int) -> str:
+    """The same script, but the machine itself drops what comes after `most` bytes. For providers that collect all output first."""
+    return shlex.join(["sh", "-c", CAPPED.replace("MOST", str(most)), "sh", script])
 
 
 class Kept(bytearray):
-    """The beginning of an output that may never end. What comes after `MOST` is read and dropped."""
+    """The beginning of an output that may never end. What comes after `most` bytes is read and dropped."""
+
+    def __init__(self, most: int) -> None:
+        super().__init__()
+        self._most = most
 
     def take(self, piece: bytes | None) -> None:
-        self.extend((piece or b"")[: max(0, MOST - len(self))])
+        self.extend((piece or b"")[: max(0, self._most - len(self))])
 
 
 class Capped:
     """Before a machine of another package that has no limit of its own."""
 
+    most = 64 * 2**20
+
     def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
-        return super().execute(capped(command), timeout=timeout)  # type: ignore[misc]
+        return super().execute(capped(command, self.most), timeout=timeout)  # type: ignore[misc]
 
 
 class ShellMachine(BaseSandbox):
-    def __init__(self, name: str, command_seconds: int) -> None:
-        self._name, self._seconds = name, command_seconds
+    def __init__(self, name: str, settings: SandboxSettings) -> None:
+        self._name, self._s, self._seconds = name, settings, settings.command_seconds
+        self._most = settings.max_transfer_mb * 2**20
 
     @property
     def id(self) -> str:
@@ -64,10 +70,10 @@ class ShellMachine(BaseSandbox):
     def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
         seconds = max(1, timeout or self._seconds)
         code, output = self._run(command, {}, seconds)
-        text = output[:MAX_OUTPUT].decode(errors="replace")
+        text = output[: self._s.max_output].decode(errors="replace")
         if code == 137:
             text += f"\n[stopped: more than {seconds} seconds or too much memory]"
-        return ExecuteResponse(output=text, exit_code=code, truncated=len(output) > MAX_OUTPUT)
+        return ExecuteResponse(output=text, exit_code=code, truncated=len(output) > self._s.max_output)
 
     def upload_files(self, files: list[tuple[str, bytes]]) -> list[FileUploadResponse]:
         return [FileUploadResponse(path=p, error=self._write(p, data)) for p, data in files]
