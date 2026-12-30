@@ -1,0 +1,374 @@
+"""Turns an agent definition into deepagents' building blocks: middleware, file backend, permissions, subagents."""
+
+from __future__ import annotations
+
+import hashlib
+from collections.abc import Callable
+from typing import Any
+
+from deepagents.backends.protocol import WriteResult
+from deepagents import FilesystemMiddleware, FilesystemPermission, SubAgent
+#% if cookiecutter.async_subagents
+from deepagents import AsyncSubAgent
+#% endif
+from deepagents.backends import CompositeBackend, FilesystemBackend, StateBackend, StoreBackend
+from deepagents.middleware.rubric import RubricMiddleware
+from deepagents.middleware.summarization import SummarizationMiddleware, create_summarization_tool_middleware
+from langchain.agents.middleware import (
+    AgentMiddleware,
+    ClearToolUsesEdit,
+    ContextEditingMiddleware,
+    ModelCallLimitMiddleware,
+    TodoListMiddleware,
+    ToolCallLimitMiddleware,
+    ToolSearchMiddleware,
+)
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+
+#% if cookiecutter.sandbox != "none"
+from agentburst.agent_runtime.commands import refusal
+#% endif
+from agentburst.agent_runtime.approvals import Approvals
+from agentburst.agent_runtime.config import AgentConfig
+from agentburst.agent_runtime.context import KNOWLEDGE, NOTES, ContextBuilder, Wanted
+from agentburst.agent_runtime.guardrails import GuardrailMiddleware
+from agentburst.agent_runtime.instructions import Instructions
+from agentburst.agent_runtime.plugins import PLUGINS
+#% if cookiecutter.code_interpreter in ["python", "both"]
+from agentburst.agent_runtime.python_code import PythonCode
+#% endif
+#% if cookiecutter.skills and cookiecutter.sandbox != "none"
+from agentburst.agent_runtime.sandbox.base import SKILLS_AT
+#% endif
+from agentburst.agent_runtime.tools.base import Registry, retried, to_json
+from agentburst.config.settings import Backoff, Settings
+from agentburst.domain.errors import ValidationFailed
+
+MEMORY_FILE = "/memories/AGENTS.md"
+READ_TOOLS = ["ls", "read_file", "glob", "grep"]
+WRITE_TOOLS = ["write_file", "edit_file", "delete"]
+
+SAME_CALL = "You already made this call several times with the same arguments. Change your approach, or tell the user what is blocking you."
+
+#% if cookiecutter.skills and cookiecutter.sandbox != "none"
+SKILL_FILES = f"- The files of your skills are also in the sandbox, in {SKILLS_AT}/<skill>/. Run their scripts from there.\n"
+
+#% endif
+
+
+def files_namespace(user_id: str) -> tuple[str, str]:
+    """Where a user's persistent files are in the store. Hashed: ids may contain characters the store refuses."""
+    return ("files", hashlib.sha256(user_id.encode()).hexdigest())
+
+
+class MemoryFiles(StoreBackend):
+    """Tells the agent about a name that cannot be used, instead of ending the run."""
+
+    async def awrite(self, file_path: str, content: str) -> WriteResult:
+        try:
+            return await super().awrite(file_path, content)
+        except ValueError as e:
+            return WriteResult(error=f"Error: {e}")
+
+
+class PromptMiddleware(AgentMiddleware[Any, Any, Any]):
+    """Fills in the agent's prompt. Done for every request, because a graph outlives the day and serves many users."""
+
+    def __init__(self, instructions: Instructions, template: str) -> None:
+        super().__init__()
+        self._instructions, self._template = instructions, template
+
+    async def awrap_model_call(self, request: Any, handler: Any) -> Any:
+        filled = self._instructions.render(self._template, request.runtime.context.user_id)
+        # Only our part is a template, not what deepagents adds to it.
+        text = request.system_message.text.replace(self._template, filled, 1)
+        return await handler(request.override(system_message=SystemMessage(text)))
+
+
+class ContextMiddleware(AgentMiddleware[Any, Any, Any]):
+    """Adds the context sources of the agent to the system prompt, after the prompt of the agent. Skills and files of memory follow it."""
+
+    def __init__(self, builder: ContextBuilder, names: list[str]) -> None:
+        super().__init__()
+        self._builder, self._names = builder, names
+
+    async def awrap_model_call(self, request: Any, handler: Any) -> Any:
+        question = next((m.text for m in reversed(request.messages) if isinstance(m, HumanMessage)), "")
+        added = await self._builder.build(self._names, Wanted(request.runtime.context, question))
+        if added:
+            current = request.system_message.text if request.system_message else ""
+            request = request.override(system_message=SystemMessage(f"{current}\n\n{added}"))
+        return await handler(request)
+
+
+class RetryTools(AgentMiddleware[Any, Any, Any]):
+    """Repeats a tool that only reads when it fails for a technical reason."""
+
+    def __init__(self, names: list[str], retries: int, backoff: Backoff) -> None:
+        super().__init__()
+        self._names, self._retries = set(names), retries
+        self._backoff = backoff
+
+    async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+        return await retried(lambda: handler(request), self._retries if request.tool_call["name"] in self._names else 0, self._backoff)
+
+
+class NoteStrangers(AgentMiddleware[Any, Any, Any]):
+    """Writes down that a conversation reads text of strangers, before it does. Subagents share the note."""
+
+    def __init__(self, approvals: Approvals) -> None:
+        super().__init__()
+        self._approvals = approvals
+
+    async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+        if self._approvals.exposes(request.tool_call["name"]):
+            await request.runtime.context.exposure.note()
+        return await handler(request)
+
+
+class StopLoopsMiddleware(AgentMiddleware[Any, Any, Any]):
+    """Ends the repetition of one and the same call, which costs money and leads nowhere."""
+
+    def __init__(self, limit: int) -> None:
+        super().__init__()
+        self._limit = limit
+
+    async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+        call, count = request.tool_call, 0
+        for m in reversed(request.state["messages"]):
+            if isinstance(m, HumanMessage):
+                break
+            if isinstance(m, AIMessage):
+                count += sum((c["name"], c["args"]) == (call["name"], call["args"]) for c in m.tool_calls)
+        if count > self._limit:
+            return ToolMessage(SAME_CALL, tool_call_id=call["id"], name=call["name"], status="error")
+        return await handler(request)
+
+
+#% if cookiecutter.sandbox != "none"
+class CommandRulesMiddleware(AgentMiddleware[Any, Any, Any]):
+    """`allowed_commands` and `denied_commands`; file_permissions cover the file tools, not the shell."""
+
+    def __init__(self, allowed: list[str], denied: list[str]) -> None:
+        super().__init__()
+        self._allowed, self._denied = allowed, denied
+
+    async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+        call = request.tool_call
+        if call["name"] == "execute" and (no := refusal(str(call["args"].get("command", "")), self._allowed, self._denied)):
+            return ToolMessage(no, tool_call_id=call["id"], name=call["name"], status="error")
+        return await handler(request)
+
+
+#% endif
+class Harness:
+    def __init__(
+        self, settings: Settings, tools: Registry, context: ContextBuilder, sandbox: Any = None, skills: Any = None
+    ) -> None:
+        self._s, self._tools, self.context = settings, tools, context
+        self._sandbox, self._library = sandbox, skills
+        self.approvals = Approvals(settings.features.hitl, settings.hitl, tools)
+        self.instructions = Instructions(settings.agents)
+
+    @property
+    def skills_at(self) -> str:
+        """Changes when the skills do."""
+        return str(self._library.folder) if self._library else ""
+
+    def check(self, c: AgentConfig) -> None:
+        """Refuse names that do not exist here, with the ones that do."""
+        used = {t for ts in [c.tools, *(s.tools for s in c.subagents)] for t in ts}
+        models = {x for x in [c.model, *c.fallback_models, *(s.model for s in c.subagents)] if x}
+        known: list[tuple[str, set[str], Any]] = [
+            ("tools", used, self._tools),
+            ("models", models, self._s.llm.models),
+            ("plugins", set(c.plugins), PLUGINS),
+            ("context sources", set(c.context), self.context.names),
+            ("guards", set(c.guards), self._s.guardrails.models if self._s.features.guardrails else ()),
+        ]
+        #% if cookiecutter.skills
+        skills = self._library.names
+        known.append(("skills", {x for xs in [c.skills, *(s.skills for s in c.subagents)] for x in xs}, skills))
+        #% endif
+        #% if cookiecutter.async_subagents
+        known.append(("remote agents", set(c.remote_agents), self._s.remote_agents))
+        #% endif
+        for kind, wanted, offered in known:
+            if unknown := wanted - set(offered):
+                raise ValidationFailed(
+                    f"unknown or disabled {kind}: {', '.join(sorted(unknown))}", available=sorted(offered)
+                )
+        for text in (c.system_prompt, *(s.system_prompt for s in c.subagents)):
+            self.instructions.check(text)
+        if no := self.approvals.refused(c.approvals):
+            raise ValidationFailed(no)
+        names = [s.name for s in c.subagents] + ["general-purpose"] * c.general_purpose_subagent
+        if len(set(names)) != len(names):
+            raise ValidationFailed("subagent names must be unique")
+
+    # --- files ---
+
+    def backend(self, c: AgentConfig) -> Any:
+        default: Any = StateBackend()
+        #% if cookiecutter.sandbox != "none"
+        if c.sandbox:
+            default = self._sandbox
+            #% if cookiecutter.skills
+            default = self._sandbox.with_skills([self._library.path(x) for x in self._skills(c)])
+            #% endif
+        #% endif
+        routes: dict[str, Any] = {}
+        if c.files == "persistent":
+            routes["/memories/"] = MemoryFiles(namespace=lambda rt: files_namespace(rt.context.user_id))
+        #% if cookiecutter.skills
+        if self._skills(c):
+            routes["/skills/"] = FilesystemBackend(root_dir=self._library.folder, virtual_mode=True)
+        #% endif
+        return CompositeBackend(default=default, routes=routes) if routes else default
+
+    @staticmethod
+    def permissions(c: AgentConfig) -> list[FilesystemPermission]:
+        rules = [FilesystemPermission(list(p.operations), p.paths, p.mode) for p in c.file_permissions]
+        #% if cookiecutter.skills
+        if Harness._skills(c):
+            rules.insert(0, FilesystemPermission(["write"], ["/skills/**"], "deny"))
+        #% endif
+        return rules
+
+    #% if cookiecutter.skills
+    @staticmethod
+    def _skills(c: AgentConfig) -> list[str]:
+        return sorted({x for xs in [c.skills, *(s.skills for s in c.subagents)] for x in xs})
+
+    #% endif
+    #% if cookiecutter.skills and cookiecutter.sandbox != "none"
+    @staticmethod
+    def skill_files(c: AgentConfig, skills: list[str]) -> str:
+        return SKILL_FILES if c.sandbox and skills else ""
+
+    #% endif
+    # --- middleware ---
+
+    def middleware(self, c: AgentConfig, model: Any, backend: Any, template: str, *, main: bool = True) -> list[Any]:
+        """The first entry is the outermost. An entry with the name of a deepagents default replaces that default."""
+        file_tools: list[Any] = ["read_file"] if c.files == "none" else [*READ_TOOLS, *WRITE_TOOLS]
+        #% if cookiecutter.sandbox != "none"
+        if c.sandbox:
+            file_tools = [*READ_TOOLS, *WRITE_TOOLS, "execute"]
+        #% endif
+        shared = self._s.agents
+        own: dict[str, Any] = {"summary_prompt": shared.summary_prompt} if shared.summary_prompt else {}
+        stack: list[Any] = [
+            *([PromptMiddleware(self.instructions, template)] if self.instructions.is_template(template) else []),
+            # read_file cannot be removed. Without files it only reaches the conversation's own scratch space.
+            FilesystemMiddleware(backend=backend, tools=file_tools),
+            ModelCallLimitMiddleware(run_limit=c.max_model_calls),
+            ToolCallLimitMiddleware(run_limit=c.max_tool_calls),
+            StopLoopsMiddleware(c.max_same_calls),
+        ]
+        if self.approvals.watched:
+            stack.append(NoteStrangers(self.approvals))
+        #% if cookiecutter.sandbox != "none"
+        if c.allowed_commands or c.denied_commands:
+            stack.append(CommandRulesMiddleware(c.allowed_commands, c.denied_commands))
+        #% endif
+        if told := [*c.context, *([NOTES] if self._s.features.memory else []), *([KNOWLEDGE] if c.knowledge_base_ids else [])]:
+            stack.append(ContextMiddleware(self.context, told))
+        if c.summarize_at_tokens:
+            stack.append(
+                SummarizationMiddleware(
+                    model,
+                    backend=backend,
+                    trigger=("tokens", c.summarize_at_tokens),
+                    keep=("messages", shared.keep_messages),
+                    **own,
+                )
+            )
+        if c.clear_tool_results_at_tokens:
+            edit = ClearToolUsesEdit(trigger=c.clear_tool_results_at_tokens, keep=shared.keep_tool_results)
+            stack.append(ContextEditingMiddleware(edits=[edit]))
+        reading = [n for n, t in self._tools.items() if not t.writes]
+        if c.tool_retries and reading:
+            stack.append(RetryTools(reading, c.tool_retries, self._s.retries.tools))
+        if c.planning:
+            stack.append(TodoListMiddleware())
+        #% if cookiecutter.code_interpreter in ["python", "both"]
+        if "python" in c.code_interpreter:
+            stack.append(PythonCode(shared.code_seconds))
+        #% endif
+        #% if cookiecutter.code_interpreter in ["javascript", "both"]
+        if "javascript" in c.code_interpreter:
+            from langchain_quickjs import CodeInterpreterMiddleware
+
+            # Code may not call tools or subagents: that would get around the user's approval.
+            stack.append(CodeInterpreterMiddleware(ptc=None, subagents=False, timeout=shared.code_seconds))
+        #% endif
+        if c.tool_search:
+            stack.append(ToolSearchMiddleware(searchable_tools=self._tool_names(c)))
+        if main:
+            delegations = {"tool_name": "task", "run_limit": c.max_delegations}
+            if c.subagents or c.general_purpose_subagent:
+                stack.append(ToolCallLimitMiddleware(**delegations))  # type: ignore[arg-type]
+            if c.compact_tool:
+                stack.append(create_summarization_tool_middleware(model, backend))
+            if c.rubric:
+                stack.append(RubricMiddleware(model=model, max_iterations=c.max_revisions))
+        stack += [PLUGINS[name]() for name in c.plugins]
+        if self._s.features.guardrails:
+            # Innermost: nobody else sees unredacted results, and a refused request still ends the others properly.
+            stack.append(GuardrailMiddleware())
+        return stack
+
+    def _tool_names(self, c: AgentConfig) -> list[str]:
+        return [n for n in c.tools if n in self._tools]
+
+    # --- subagents ---
+
+    def subagents(self, c: AgentConfig, pick: Callable[[list[str]], list[Any]], model: Any, backend: Any) -> list[Any]:
+        out: list[Any] = []
+        for s in c.subagents:
+            tools = pick(s.tools)
+            if s.tools and not tools:
+                continue  # everything it could do is switched off
+            own = model(s.model) if s.model else model(None)
+            #% if cookiecutter.skills and cookiecutter.sandbox != "none"
+            prompt = self.instructions.compose(s.system_prompt, self.skill_files(c, s.skills))
+            #% else
+            prompt = self.instructions.compose(s.system_prompt)
+            #% endif
+            sub = SubAgent(
+                name=s.name,
+                description=s.description,
+                system_prompt=prompt,
+                tools=tools,
+                model=own,
+                middleware=self.middleware(c, own, backend, prompt, main=False),
+            )
+            #% if cookiecutter.skills
+            if s.skills:
+                sub["skills"] = [f"/skills/{x}/" for x in s.skills]
+            #% endif
+            out.append(sub)
+        if c.general_purpose_subagent:
+            prompt = self.instructions.compose(c.system_prompt)
+            out.append(
+                SubAgent(
+                    name="general-purpose",
+                    description="Handles a long or complex side task on its own and returns only the result.",
+                    system_prompt=prompt,
+                    tools=pick(c.tools),
+                    model=model(None),
+                    middleware=self.middleware(c, model(None), backend, prompt, main=False),
+                )
+            )
+        #% if cookiecutter.async_subagents
+        for name in c.remote_agents:
+            r = self._s.remote_agents[name]
+            headers = {k: v.get_secret_value() for k, v in r.headers.items()}
+            out.append(
+                AsyncSubAgent(
+                    name=name, description=r.description, graph_id=r.graph_id, url=r.url, headers=headers
+                )
+            )
+        #% endif
+        return out
