@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from functools import wraps
 from contextvars import ContextVar
@@ -30,6 +30,8 @@ class RegisteredTool:
     tool: BaseTool
     writes: bool = False
     source: str = ""  # such as mcp:github
+    uses: tuple[str, ...] = ()  # the tools that a graph flow calls
+    diagram: str = ""  # of a graph flow, in Mermaid
 
 
 @dataclass(frozen=True)
@@ -76,6 +78,14 @@ class Registry(dict[str, RegisteredTool]):
     def named(self, names: list[str]) -> list[str]:
         """The tools behind the names in an agent. One that is switched off since the agent was saved is left out."""
         return list(dict.fromkeys(x for n in names for x in self.instead.get(n, [n]) if x in self))
+
+    def reach(self, names: Iterable[str]) -> set[str]:
+        """These tools and the ones they call themselves."""
+        return {x for n in names for x in (n, *(self[n].uses if n in self else ()))}
+
+    def acts(self, name: str) -> bool:
+        """Whether a call can change something."""
+        return any(self[n].writes for n in self.reach([name]) if n in self)
 
     def add[T: BaseTool](self, *, writes: bool = False, source: str = "") -> Callable[[T], T]:
         """`writes` means the tool changes something: with features.hitl on, the user approves each call."""

@@ -117,6 +117,8 @@ Each part is a LangChain middleware. `Harness.middleware()` returns ours; deepag
 #% endif
 | | `SummarizationTool` | `compact_tool` | The tool `compact_conversation` |
 | | `Rubric` | `rubric` | A second model call checks the answer |
+| | `AutoMode` | `judge_calls` | A second model blocks risky calls. After the approval of the user, never in place of it |
+| | `ModelRouter` | `routes` | Chooses the model for each answer |
 | | your plugins | `plugins` | In the order of the list |
 | | `Guardrail` | `features.guardrails` | Innermost of ours: nothing else sees results with secrets in them |
 #% if p.skills

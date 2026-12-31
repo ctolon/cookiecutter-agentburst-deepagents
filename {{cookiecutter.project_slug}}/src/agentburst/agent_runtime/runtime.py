@@ -9,8 +9,9 @@ import re
 import time
 from collections import OrderedDict
 from collections.abc import AsyncIterator, Awaitable, Callable
+from functools import partial
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from deepagents import (
     GeneralPurposeSubagentProfile,
@@ -21,6 +22,7 @@ from deepagents import (
 from langchain.agents.structured_output import ToolStrategy
 from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.graph import END
 from langgraph.store.base import BaseStore
 from langgraph.types import Command
 from pydantic import ValidationError
@@ -28,28 +30,40 @@ from pydantic import ValidationError
 from agentburst.adapters.llm.factory import build_model
 from agentburst.adapters.persistence.store import FolderStore
 from agentburst.agent_runtime import trace
-from agentburst.agent_runtime.approvals import Approvals
+from agentburst.agent_runtime.approvals import Approvals, of_client
 from agentburst.agent_runtime.approvals import CHANGES, SHELL
 from agentburst.agent_runtime.config import AgentConfig, FilePermission
-from agentburst.agent_runtime.budget import budget_of, current_budget
+from agentburst.agent_runtime.budget import Budget, budget_of, current_budget
+from agentburst.agent_runtime.flows import Asking, FlowModel, current_asking
+from agentburst.agent_runtime.outside import building_inside, outside
 from agentburst.agent_runtime.parallel import current_slots, slots, started_subagents
 from agentburst.agent_runtime.forwarding import current_run
 from agentburst.agent_runtime.context import ContextBuilder
 from agentburst.agent_runtime.guards import Guards, RunGuard, current_guard
-from agentburst.agent_runtime.harness import MEMORY_FILE, Harness, files_namespace
+from agentburst.agent_runtime.harness import MEMORY_FILE, FollowSchema, Harness, files_namespace
 from agentburst.agent_runtime.images import Images, current_images, refuse_hidden
 from agentburst.agent_runtime.model import PROVIDER, GuardedChatModel, current_vault, kept_reasoning
 from agentburst.agent_runtime.tools.base import Registry
+from agentburst.agent_runtime.tools.builtin import client_tool
+#% if cookiecutter.queue == "temporal" or cookiecutter.all_adapters
+from agentburst.application.ports import Exposure
+#% endif
 from agentburst.application.ports import Decisions, PendingAction, RunContext, RunEvent, RunProbe
 from agentburst.config.settings import ModelSettings, Settings
 from agentburst.domain.errors import QuotaExceeded, ValidationFailed
 from agentburst.domain.models import Run
 from agentburst.domain.pii import Find, PiiVault
+from agentburst.domain.schemas import ANSWER
 
 # Subagents an agent does not define would inherit every tool without our middleware.
 register_harness_profile(
     PROVIDER, HarnessProfile(general_purpose_subagent=GeneralPurposeSubagentProfile(enabled=False))
 )
+
+#% if cookiecutter.queue == "temporal" or cookiecutter.all_adapters
+if TYPE_CHECKING:
+    from agentburst.agent_runtime.workflows import Work
+#% endif
 
 _RUN_MESSAGE = re.compile(r"run-(.{36})-\d+")
 
@@ -62,11 +76,16 @@ def _passages(text: str) -> list[dict[str, Any]]:
     return [x for x in found if "document_id" in x] if isinstance(found, list) else []
 
 
+def _split(raw: dict[str, Any], ephemeral: bool = False) -> tuple[AgentConfig, bool, dict[str, Any] | None]:
+    """The definition of the agent, and what the request of this answer adds to it."""
+    return AgentConfig.model_validate({k: v for k, v in raw.items() if k != "request"}), ephemeral, raw.get("request")
+
+
 def _answer(message: Any, schema: dict[str, Any] | None) -> str:
     """The text of a message. With a response schema the answer is the arguments of the call that delivers it."""
-    if schema and isinstance(message, AIMessage):
+    if isinstance(message, AIMessage):
         for c in message.tool_calls:
-            if c["name"] == schema["title"]:
+            if c["name"] == ANSWER or (schema and c["name"] == schema["title"]):
                 return json.dumps(c["args"], ensure_ascii=False)
     return str(message.text)
 
@@ -96,6 +115,11 @@ class DeepAgentRuntime:
         self.names: Find | None = None  # looks for names before a text is masked
         self._harness = Harness(settings, tools, self._model, context, sandbox, skills)
         self._graphs: OrderedDict[str, Any] = OrderedDict()
+        self.durable: Any = None  # the module durable.py, where agents run inside Temporal workflows
+        #% if cookiecutter.queue == "temporal" or cookiecutter.all_adapters
+        self._harness.kept_here = lambda m: self.durable.hooks_outside(m) if building_inside.get() else m
+        self._harness.last = lambda: [self.durable.ToolsOutside()] if building_inside.get() else []
+        #% endif
 
     @property
     def settings(self) -> Settings:
@@ -106,6 +130,10 @@ class DeepAgentRuntime:
     def approvals(self) -> Approvals:
         return self._harness.approvals
 
+    def mount(self, folders: Any) -> None:
+        """Folders that agents see besides their own files, see application/artifacts.py."""
+        self._harness.folders = folders
+
     def become(self, other: DeepAgentRuntime) -> None:
         """Take over the settings, tools and rules of `other`. Runs that are under way keep what they started with."""
         self._s, self._tools, self._guards, self._harness, self.mcp = other._s, other._tools, other._guards, other._harness, other.mcp
@@ -113,7 +141,7 @@ class DeepAgentRuntime:
 
     # --- definitions ---
 
-    def validate(self, config: dict[str, Any]) -> dict[str, Any]:
+    def validate(self, config: dict[str, Any], request: dict[str, Any] | None = None) -> dict[str, Any]:
         try:
             parsed = AgentConfig.model_validate(config)
         except ValidationError as e:
@@ -123,7 +151,11 @@ class DeepAgentRuntime:
             ) from None
         self._harness.check(parsed)
         try:
-            self._build(parsed, ephemeral=False)
+            self._build(parsed, False, request)
+            if request and request.get("tools"):
+                has = self._graph(config, False).nodes["tools"].bound.tools_by_name.keys()
+                if taken := sorted(request["tools"].keys() & {*self._tools, *has, ANSWER}):
+                    raise ValidationFailed(f"the agent may have tools with these names itself: {', '.join(taken)}")
         except (ValueError, TypeError, NotImplementedError) as e:  # a combination deepagents does not support
             raise ValidationFailed(f"the agent cannot be built: {e}") from None
         return parsed.model_dump()
@@ -135,6 +167,7 @@ class DeepAgentRuntime:
         return {
             "model": c.model or self._s.llm.default,
             "tools": self._tools.named(c.tools),
+            **({"flow": c.flow} if c.flow else {}),
             "subagents": [s.name for s in c.subagents] + ["general-purpose"] * c.general_purpose_subagent,
             #% if cookiecutter.skills
             "skills": c.skills,
@@ -143,6 +176,10 @@ class DeepAgentRuntime:
             "guards": [*self._guards.judges(c.guards)] if self._guards else [],
             "harness": [m.name.removesuffix("Middleware") for m in parts],
         }
+
+    def flows(self) -> dict[str, str]:
+        """The graph flows as Mermaid drawings, by name."""
+        return {name: t.diagram for name, t in self._tools.items() if t.diagram}
 
     def tools(self) -> list[dict[str, Any]]:
         return [
@@ -155,7 +192,15 @@ class DeepAgentRuntime:
             for name, t in self._tools.items()
         ]
 
-    def _model(self, config: AgentConfig, alias: str | None = None) -> GuardedChatModel:
+    def _model(self, config: AgentConfig, alias: str | None = None) -> Any:
+        model = self._direct(config, alias)
+        #% if cookiecutter.queue == "temporal" or cookiecutter.all_adapters
+        if building_inside.get():
+            return self._inside(model, {"alias": alias})
+        #% endif
+        return model
+
+    def _direct(self, config: AgentConfig, alias: str | None = None) -> GuardedChatModel:
         names = [alias or config.model or self._s.llm.default, *config.fallback_models]
         if missing := [name for name in names if name not in self._s.llm.models]:
             raise ValidationFailed(f"llm.models has no '{missing[0]}' any more")
@@ -177,18 +222,21 @@ class DeepAgentRuntime:
         )
 
     def _graph(self, raw: dict[str, Any], ephemeral: bool) -> Any:
-        key = json.dumps([raw, ephemeral, self._harness.skills_at], sort_keys=True)
+        key = json.dumps([raw, ephemeral, self._harness.skills_at, building_inside.get()], sort_keys=True)
         if key in self._graphs:
             self._graphs.move_to_end(key)
             return self._graphs[key]
-        graph = self._graphs[key] = self._build(AgentConfig.model_validate(raw), ephemeral)
+        graph = self._graphs[key] = self._build(*_split(raw, ephemeral))
         if len(self._graphs) > 64:
             self._graphs.popitem(last=False)
         return graph
 
-    def _build(self, config: AgentConfig, ephemeral: bool) -> Any:
+    def _build(self, config: AgentConfig, ephemeral: bool, request: dict[str, Any] | None = None) -> Any:
         rules, own = self._harness.approvals, config.approvals
-        reads_strangers = any(rules.exposes(n) for n in (*config.tools, *(n for s in config.subagents for n in s.tools)))
+        reads_strangers = any(rules.exposes(n) for n in self._tools.reach([*config.tools, *([config.flow] if config.flow else []), *(n for s in config.subagents for n in s.tools)]))
+        #% if cookiecutter.rag
+        reads_strangers = reads_strangers or (config.knowledge_files and rules.exposes("search_knowledge"))  # the same documents, as files
+        #% endif
 
         def pick(names: list[str]) -> list[Any]:
             # A one-off conversation cannot be resumed, so tools that wait for approval are left out. A tool
@@ -196,7 +244,7 @@ class DeepAgentRuntime:
             return [
                 self._tools[n].tool
                 for n in self._tools.named(names)
-                if not (ephemeral and rules.asks(n, own=own, exposed=reads_strangers))
+                if not (ephemeral and any(rules.asks(x, own=own, exposed=reads_strangers) for x in self._tools.reach([n])))
             ]
 
         # An exact name in the rules may be another tool of deepagents.
@@ -214,9 +262,19 @@ class DeepAgentRuntime:
         if rules.watched and not ephemeral:  # these ask once the conversation has read text of strangers
             for name in ({n for n in self._tools if rules.asks(n, own=own, exposed=True)} | CHANGES) - asking:
                 interrupt_on[name] = {"allowed_decisions": rules.terms(name)[0], "when": when}
-        for name in filter(rules.waits, asking):
+        theirs, wanted = (request or {}).get("tools", {}), (request or {}).get("schema")
+        for name in (*filter(rules.waits, asking), *theirs):
             interrupt_on[name] = {"allowed_decisions": ["respond", "reject"]}
-        model, backend, h = self._model(config), self._harness.backend(config), self._harness
+        model, backend, h = self._model(config), self._harness.backend(config, ephemeral), self._harness
+        if config.flow:
+            model = FlowModel(flow=config.flow, models=self._direct(config).models)
+        checkpointer = self._checkpointer
+        #% if cookiecutter.queue == "temporal" or cookiecutter.all_adapters
+        if building_inside.get():
+            if config.flow:
+                model = self._inside(model, {"alias": None, "flow": config.flow})
+            backend, checkpointer = self.durable.reached(backend), self.durable.SaverOutside(checkpointer)
+        #% endif
         extra: dict[str, Any] = {}
         if config.long_term_memory:
             extra["memory"] = [MEMORY_FILE]
@@ -224,24 +282,29 @@ class DeepAgentRuntime:
         if config.skills:
             extra["skills"] = [f"/skills/{name}/" for name in config.skills]
         #% endif
-        if config.response_schema:
+        if wanted:
+            extra["response_format"] = ToolStrategy({**wanted, "title": ANSWER})
+        elif config.response_schema:
             extra["response_format"] = ToolStrategy(config.response_schema)
         #% if cookiecutter.skills and cookiecutter.sandbox != "none"
         prompt = h.instructions.compose(config.system_prompt, h.skill_files(config, config.skills))
         #% else
         prompt = h.instructions.compose(config.system_prompt)
         #% endif
+        middleware = h.middleware(config, model, backend, prompt, ephemeral=ephemeral)
+        if wanted:
+            middleware.append(FollowSchema(wanted))
         return create_deep_agent(
             model,
-            tools=pick(config.tools),
+            tools=[*pick([config.flow] if config.flow else config.tools), *(client_tool(name, **t) for name, t in theirs.items())],
             system_prompt=prompt,
-            middleware=h.middleware(config, model, backend, prompt),
+            middleware=middleware,
             subagents=h.subagents(config, pick, lambda alias: self._model(config, alias), backend) or None,
             permissions=h.permissions(config) or None,
             backend=backend,
             interrupt_on=interrupt_on or None,
             context_schema=RunContext,
-            checkpointer=self._checkpointer,
+            checkpointer=checkpointer,
             store=self._store,
             **extra,
         )
@@ -298,46 +361,14 @@ class DeepAgentRuntime:
     async def execute(
         self, run: Run, config: dict[str, Any], ctx: RunContext, decisions: Decisions | None, resume: bool, one_step: bool = False
     ) -> AsyncIterator[RunEvent]:
-        data: Any
         refuse_hidden(self._s, config.get("model"), run.input)
-        guard = RunGuard(self._guards, ctx, config.get("guards", ())) if self._guards else None
-        budget = budget_of(run)
-        if decisions:
-            asked = {i.id: i.value for i in (await self._graph(config, run.ephemeral).aget_state(self._at(run.thread_id))).interrupts}
-            resumed = {
-                i: {"decisions": ds, "asked": asked[i]["asked"], "pause": asked[i]["pause"]}
-                if "pause" in asked.get(i, {})  # a question of an MCP server, see tools/mcp.py
-                else {"decisions": [self._answer(d) for d in ds]}
-                for i, ds in decisions.items()
-            }
-            data = Command(resume=resumed)
-        elif resume:
-            data = None
-        else:
-            data = {"messages": []}
-            if rubric := config.get("rubric"):
-                data["rubric"] = rubric
+        budget, events = budget_of(run), asyncio.Queue[RunEvent | None]()
         options: Any = {**self._at(run.thread_id), "recursion_limit": 250, "callbacks": self._callbacks(run)}
-        events: asyncio.Queue[RunEvent | None] = asyncio.Queue()
 
         async def work() -> None:
-            current_vault.set(PiiVault(self.names))
-            current_images.set(Images(lambda id: self._load_image(run.user_id, id), self._s))
-            current_run.set(ctx)
-            current_guard.set(guard)
+            self._enter(run, config, ctx, events.put_nowait, {})
             current_budget.set(budget)
-            current_slots.set(slots(config.get("max_parallel_delegations") or self._s.agents.max_parallel_delegations))
-            kept_reasoning.set({})
-            started_subagents.set([])
-            trace.report.set(events.put_nowait)
-            if guard:
-                guard.report = events.put_nowait
-            if {% if cookiecutter.playground %}self._s.features.playground or {% endif %}self._s.features.debug:
-                trace.current.set(events.put_nowait)
-            if not decisions and not resume:
-                for i, m in enumerate(run.input):
-                    text = await guard.cleaned(m["content"]) if guard and m["role"] != "assistant" else m["content"]
-                    data["messages"].append(self._incoming({**m, "content": text}, self._message_id(run.id, i)))
+            data = await self._data(run, config, decisions, resume)
             stream = self._graph(config, run.ephemeral).astream(
                 data, options, context=ctx, stream_mode=["messages", "updates"], subgraphs=True, version="v2",
                 durability="sync",  # a step is saved before the next begins, so a crash never forgets a tool call
@@ -363,6 +394,146 @@ class DeepAgentRuntime:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await task
 
+    def _enter(self, run: Run, config: dict[str, Any], ctx: RunContext, report: Callable[[RunEvent], None], reasoning: dict[Any, Any]) -> None:
+        """What the parts of an agent look for while they work."""
+        guard = RunGuard(self._guards, ctx, config.get("guards", ())) if self._guards else None
+        current_vault.set(PiiVault(self.names))
+        current_images.set(Images(lambda id: self._load_image(run.user_id, id), self._s))
+        current_run.set(ctx)
+        current_guard.set(guard)
+        kept_reasoning.set(reasoning)
+        trace.report.set(report)
+        trace.counts.set(report)
+        if guard:
+            guard.report = report
+        if self._shows_all:
+            trace.current.set(report)
+        self._shared(config)
+        own = _split(config)[0]
+        current_asking.set(Asking(self._direct(own), self._harness.rendered(own.system_prompt, run.user_id) if own.flow else "", own.max_model_calls))
+
+    def _shared(self, config: dict[str, Any]) -> None:
+        """What an agent and its subagents count together."""
+        of_client.set((config.get("request") or {}).get("tools") or {})
+        if started_subagents.get() is None:
+            current_slots.set(slots(config.get("max_parallel_delegations") or self._s.agents.max_parallel_delegations))
+            started_subagents.set([])
+
+    @property
+    def _shows_all(self) -> bool:
+        return {% if cookiecutter.playground %}self._s.features.playground or {% endif %}self._s.features.debug
+
+    async def _data(self, run: Run, config: dict[str, Any], decisions: Decisions | None, resume: bool) -> Any:
+        """What the graph goes on with: new messages, what the user decided, or nothing after a crash."""
+        if decisions:
+            asked = {i.id: i.value for i in (await self._graph(config, run.ephemeral).aget_state(self._at(run.thread_id))).interrupts}
+            resumed = {
+                i: {"decisions": ds, "asked": asked[i]["asked"], "pause": asked[i]["pause"]}
+                if "pause" in asked.get(i, {})  # a question of an MCP server, see tools/mcp.py
+                else {"decisions": [self._answer(d) for d in ds], **{k: asked[i][k] for k in ("asked", "thought") if k in asked.get(i, {})}}
+                for i, ds in decisions.items()
+            }
+            return Command(resume=resumed)
+        if resume:
+            return None
+        data: dict[str, Any] = {"messages": []}
+        if rubric := config.get("rubric"):
+            data["rubric"] = rubric
+        guard = current_guard.get()
+        for i, m in enumerate(run.input):
+            text = await guard.cleaned(m["content"]) if guard and m["role"] != "assistant" else m["content"]
+            data["messages"].append(self._incoming({**m, "content": text}, self._message_id(run.id, i)))
+        return data
+
+#% if cookiecutter.queue == "temporal" or cookiecutter.all_adapters
+    # --- inside a Temporal workflow, see workflows.py ---
+
+    def _inside(self, model: Any, about: dict[str, Any]) -> Any:
+        return self.durable.WorkflowModel(model="run", activity_options=self.durable.activity_options(self._s), direct=model, about=about)
+
+    def model_of_run(self, work: Work, about: dict[str, Any]) -> Any:
+        """In an activity: the model that a request in the workflow stands for."""
+        found, used = work.prepared, about.get("used") or {}
+        trace.counts.set(None)  # the workflow does
+        if found.run.token_limit:
+            current_budget.set(Budget(found.run.token_limit, used.get("input_tokens", 0) + used.get("output_tokens", 0)))
+        if (guard := current_guard.get()) and about.get("checked"):
+            guard.remember(about["checked"])
+        model = self._direct(_split(found.config)[0], about["alias"])
+        return FlowModel(flow=about["flow"], models=model.models) if about.get("flow") else model
+
+    def reason(self, e: Exception) -> Exception:
+        """The error to report. The framework may have wrapped ours in one of its own."""
+        return QuotaExceeded("the token limit of this answer is reached") if (budget := current_budget.get()) and budget.spent else e
+
+    def enter(self, work: Work) -> None:
+        found = work.prepared
+        self._enter(found.run, found.config, found.ctx, work.report, work.more.setdefault("reasoning", {}))
+
+    async def _recorded(self) -> dict[str, Any]:
+        """What a workflow starts with. Temporal keeps it, so that a repetition sees the same."""
+        found = self.durable.current_prepared.get()
+        run, ctx = found.run, found.ctx
+        refuse_hidden(self._s, found.config.get("model"), run.input)
+        data = await self._data(run, found.config, found.decisions, found.started)
+        return {
+            "run": {"id": run.id, "thread_id": run.thread_id, "user_id": run.user_id, "agent_id": run.agent_id, "ephemeral": run.ephemeral},
+            "attempt": ctx.attempt,
+            "groups": ctx.groups,
+            "exposed": ctx.exposure.seen,
+            "used": run.usage,
+            "config": found.config,
+            "data": self.durable.packed(data),
+            "checked": guard.known() if (guard := current_guard.get()) else None,
+        }
+
+    async def think(self, run_id: str, report: Any) -> None:
+        begun = await outside("begin", dict[str, Any], self._recorded)
+        about, config = begun["run"], begun["config"]
+
+        async def note() -> None:
+            if found := current_run.get():
+                await found.exposure.note()
+
+        ctx = RunContext(
+            run_id, about["thread_id"], about["user_id"], about["agent_id"], begun["attempt"], about["ephemeral"],
+            tuple(config.get("knowledge_base_ids", ())), config.get("knowledge") or {},
+            approvals=config.get("approvals", {}), groups=tuple(begun["groups"]), lasting=True,
+            exposure=Exposure(begun["exposed"], lambda: outside("exposure", None, note)),
+        )  # fmt: skip
+        live = self.durable.Live(report, begun["used"])
+        trace.counts.set(live)
+        current_run.set(ctx)
+        self._shared(config)
+        if self._guards:
+            guard = RunGuard(self._guards, ctx, config.get("guards", ()))
+            guard.remember(begun["checked"])  # so it has nothing left to ask
+            current_guard.set(guard)
+        if self._shows_all:
+            trace.current.set(live)
+        self.durable.current_use.set({"used": live.used, "checked": begun["checked"]})
+
+        loop: Any = asyncio.get_running_loop()
+        loop.call_soon_threadsafe = partial(self.durable.crossing, loop)
+        self.durable.current_events.set(self._events)
+
+        def make() -> Any:
+            building_inside.set(True)
+            return self._graph(config, about["ephemeral"])
+
+        stream = self.durable.in_thread(make).astream(
+            self.durable.unpacked(begun["data"]), {**self._at(about["thread_id"]), "recursion_limit": 250}, context=ctx,
+            stream_mode=["updates"], subgraphs=True, version="v2",
+            durability="exit",  # until the end or a question, Temporal keeps the steps
+        )  # fmt: skip
+        async for part in stream:
+            for event in self._events(part):
+                live(event)
+
+    async def act(self, work: Work, name: str, args: Any) -> Any:
+        raise RuntimeError(f"there is no activity '{name}'")  # those of the plugin have names of their own
+
+    #% endif
     async def settle(self, run: Run, config: dict[str, Any], results: dict[str, dict[str, str]]) -> None:
         graph, at = self._graph(config, run.ephemeral), self._at(run.thread_id)
         messages = (await graph.aget_state(at)).values.get("messages", [])
@@ -377,6 +548,8 @@ class DeepAgentRuntime:
                     continue
                 if c["id"] in sent:
                     text = sent[c["id"]]
+                elif parts := [v for k, v in sent.items() if k.startswith(f"{c['id']}.")]:  # what the steps of a flow did
+                    text = f"The flow was broken off. All its operations: {json.dumps(parts)}"
                 elif c["name"] == "task":
                     # A subagent keeps its own messages, so its results are reported as the answer to the task.
                     text = "The task was broken off. All operations of that request: " + json.dumps(
@@ -428,17 +601,6 @@ class DeepAgentRuntime:
                     ]
                     for c in m.tool_calls if trace.current.get() else []:
                         events.append(RunEvent("trace.call", {"at": time.time(), "call_id": c["id"], "tool": c["name"], "args": c["args"], "source": source}))
-                    if u := m.usage_metadata:
-                        events.append(
-                            RunEvent(
-                                "usage",
-                                {
-                                    "input_tokens": u["input_tokens"],
-                                    "output_tokens": u["output_tokens"],
-                                    "model_calls": 1,
-                                },
-                            )
-                        )
                 elif isinstance(m, ToolMessage):
                     events.append(
                         RunEvent(
@@ -468,10 +630,12 @@ class DeepAgentRuntime:
     async def messages(self, thread_id: str, config: dict[str, Any]) -> list[dict[str, Any]]:
         state = await self._reader(config).aget_state(self._at(thread_id))
         schema = config.get("response_schema")
+        refused = {m.tool_call_id for m in state.values.get("messages", []) if isinstance(m, ToolMessage) and m.name == ANSWER and m.status == "error"}
         shown = [
             {**self._message(m), "content": text}
             for m in state.values.get("messages", [])
-            if (isinstance(m, AIMessage) or (isinstance(m, HumanMessage) and _RUN_MESSAGE.fullmatch(m.id or "")))  # not what the harness told the model
+            if not (isinstance(m, AIMessage) and any(c["id"] in refused for c in m.tool_calls))  # it did not follow the schema
+            and (isinstance(m, AIMessage) or (isinstance(m, HumanMessage) and _RUN_MESSAGE.fullmatch(m.id or "")))  # not what the harness told the model
             and ((text := _answer(m, schema)) or m.additional_kwargs.get("images"))
         ]
         out, run_id = [], None
@@ -487,6 +651,25 @@ class DeepAgentRuntime:
             await self._sandbox.forget(run_id)
         #% endif
         return
+
+    async def branch(self, thread_id: str, run_id: str, target: str, config: dict[str, Any], before: bool = False) -> bool:
+        graph, at = self._reader(config), self._at(target)
+        async for state in graph.aget_state_history(self._at(thread_id)):
+            runs = [found[1] for m in state.values.get("messages", []) if isinstance(m, HumanMessage) and (found := _RUN_MESSAGE.fullmatch(m.id or ""))]
+            if before:
+                if run_id in runs:
+                    continue
+                if not runs:
+                    return False
+            elif run_id not in runs:
+                return False
+            elif runs[-1] != run_id:
+                continue
+            values = {k: v for k, v in state.values.items() if v is not None}
+            await graph.aupdate_state(at, values, as_node="tools")
+            await graph.aupdate_state(at, None, as_node=END)  # nothing is left to do
+            return True
+        return False
 
     async def delete_thread(self, thread_id: str) -> None:
         await self._checkpointer.adelete_thread(thread_id)

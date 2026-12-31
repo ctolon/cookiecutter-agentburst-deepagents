@@ -80,7 +80,13 @@ The files must be on a local disk that all processes of the machine see, such as
 | `conversation_messages` | What conversations [wrote to each other](sessions.md#let-conversations-write-to-each-other) | `text` |
 | `images` | Pictures in messages, see [images-and-speech.md](images-and-speech.md) | `data` |
 | `threads` | Conversations | `title` |
-| `runs` | One row per answer, with status, lease and usage | `input`, `output`, `system_prompt`, `client_headers`{% if p.rag %}; `sources` with `knowledge.encrypt_passages`{% endif %} |
+#% if p.rag
+| `artifacts` | Names and sizes of the files under `/artifacts`; the content is in the file storage | |
+#% endif
+#% if p.skills
+| `skill_proposals` | Skills that agents proposed, with what an administrator decided | `text` |
+#% endif
+| `runs` | One row per answer, with status, lease and usage | `input`, `output`, `system_prompt`, `request`, `client_headers`{% if p.rag %}; `sources` with `knowledge.encrypt_passages`{% endif %} |
 | `approvals` | Calls that waited or wait for the user | `args`, `summary`, `message` |
 | `tool_executions` | The action ledger. Has no foreign key, so it outlives the conversation | `result` |
 | `outbox`, `queue_jobs` | Jobs on their way; the second one is the queue `postgres` | |
@@ -153,7 +159,7 @@ flowchart LR
 - Everything else, such as threads, runs, approvals and the ledger, stays in the database. To have that in a file too, use [SQLite](#everything-in-sqlite).
 - The folder of a user is the SHA-256 of their id: `printf ada | sha256sum`.
 - A file is written beside its target and then renamed, so a crash leaves the old one or the new one.
-- The API and all workers need the same folder. On several machines that means a shared disk such as NFS. In Compose `/data/files` is a volume that all of them mount{% if p.kubernetes %}; the Kubernetes manifests mount none{% endif %}.
+- The API and all workers need the same folder. On several machines that means a shared disk such as NFS. In Compose `/data/files` is a volume that all of them mount{% if p.kubernetes %}; the Kubernetes manifests {% if p.rag and p.file_storage == "filesystem" %}mount the volume `files` there{% else %}mount none{% endif %}{% endif %}.
 - Changing the setting does not move what is there: conversations that wait for an approval cannot go on, and memory files seem empty.
 - Checkpoints are always encrypted when `security.encryption_key` is set.
 

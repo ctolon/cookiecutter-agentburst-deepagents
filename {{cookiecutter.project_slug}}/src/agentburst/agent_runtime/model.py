@@ -37,7 +37,7 @@ def _thought(message: AIMessageChunk) -> str:
     return "".join(str(b.get("reasoning") or "") for b in message.content_blocks if b["type"] == "reasoning")
 
 
-def _tool_name(tool: Any) -> str:
+def tool_name(tool: Any) -> str:
     return str(getattr(tool, "name", None) or (tool.get("function", tool).get("name", "") if isinstance(tool, dict) else getattr(tool, "__name__", "")))
 
 
@@ -162,6 +162,21 @@ def _broken(e: Exception) -> bool:
     return any(c.__name__ == "TransportError" and c.__module__.startswith("httpx") for c in type(e).__mro__)  # httpx or httpx2
 
 
+async def collected(chunks: AsyncIterator[ChatGenerationChunk]) -> ChatResult:
+    total: BaseMessageChunk | None = None
+    async for chunk in chunks:
+        total = chunk.message if total is None else total + chunk.message  # type: ignore[operator, assignment]
+    if not isinstance(total, AIMessageChunk):
+        raise RuntimeError("the model returned nothing")
+    message = AIMessage(
+        total.content,
+        tool_calls=total.tool_calls,
+        invalid_tool_calls=total.invalid_tool_calls,
+        usage_metadata=total.usage_metadata,
+    )
+    return ChatResult(generations=[ChatGeneration(message=message)])
+
+
 class GuardedChatModel(BaseChatModel):
     models: list[tuple[BaseChatModel, bool, dict[str, Any]]]
     """Models in order of preference, each with whether its input must be masked and extra request options."""
@@ -202,18 +217,7 @@ class GuardedChatModel(BaseChatModel):
     async def _agenerate(
         self, messages: list[BaseMessage], stop: Any = None, run_manager: Any = None, **kwargs: Any
     ) -> ChatResult:
-        total: BaseMessageChunk | None = None
-        async for chunk in self._astream(messages, stop, None, **kwargs):
-            total = chunk.message if total is None else total + chunk.message  # type: ignore[operator, assignment]
-        if not isinstance(total, AIMessageChunk):
-            raise RuntimeError("the model returned nothing")
-        message = AIMessage(
-            total.content,
-            tool_calls=total.tool_calls,
-            invalid_tool_calls=total.invalid_tool_calls,
-            usage_metadata=total.usage_metadata,
-        )
-        return ChatResult(generations=[ChatGeneration(message=message)])
+        return await collected(self._astream(messages, stop, None, **kwargs))
 
     async def _astream(
         self, messages: list[BaseMessage], stop: Any = None, run_manager: Any = None, **kwargs: Any
@@ -240,12 +244,12 @@ class GuardedChatModel(BaseChatModel):
                 whole: AIMessageChunk | None = None
                 outgoing = [_with_images(_outgoing(m, vault, keep, name), shown) for m in messages]
                 if budget:
-                    tools = [f"{_tool_name(t)}{getattr(t, 'description', '')}{getattr(t, 'args', t)}" for t in kwargs.get("guarded_tools", [])]
+                    tools = [f"{tool_name(t)}{getattr(t, 'description', '')}{getattr(t, 'args', t)}" for t in kwargs.get("guarded_tools", [])]
                     budget.ask([*(_readable(m) for m in outgoing), *tools])
                 call = trace.ModelCall(
                     name,
                     lambda sent=outgoing: ((_ROLES.get(m.type, m.type), _readable(m)) for m in sent),
-                    lambda: [_tool_name(t) for t in kwargs.get("guarded_tools", [])],
+                    lambda: [tool_name(t) for t in kwargs.get("guarded_tools", [])],
                     mask,
                 )
                 thoughts, used = StreamUnmasker(vault) if vault else None, [0, 0]
@@ -276,6 +280,7 @@ class GuardedChatModel(BaseChatModel):
                 if guard and (last := await guard.flush()):
                     yield ChatGenerationChunk(message=AIMessageChunk(content=last))
                 call.finished(*used)
+                trace.used(*used)
                 if keep is not None and whole and whole.tool_calls and isinstance(whole.content, list):
                     keep[name, whole.tool_calls[0]["id"] or ""] = [b for b in whole.content if isinstance(b, dict) and b.get("type") in REASONING]
                 if budget:

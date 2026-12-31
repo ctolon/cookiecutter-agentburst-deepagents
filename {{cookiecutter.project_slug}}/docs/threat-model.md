@@ -73,6 +73,7 @@ The risks by name; their numbers change between editions.
 |---|---|
 | An agent gets more rights than its user | Runs keep user and groups; subagents and other protocols go through the same checks |
 | A poisoned memory works later | Notes are per user, and `save_memory` asks after text of strangers when `hitl.untrusted` names the tools that read it. `features.memory: false` switches notes off |
+| A flow does what nobody approved | A graph flow calls tools through the same approvals and ledger as an agent, and only the ones in its `uses` |
 | A message from another conversation carries the attack on | The receiver counts as having read text of strangers when the sender had |
 | Chains that do not end | Limits on steps, depth of subagents and time |
 | People approve anything | The question shows the arguments as they will be used, not a summary of the model. Ask rarely, or nobody reads it |

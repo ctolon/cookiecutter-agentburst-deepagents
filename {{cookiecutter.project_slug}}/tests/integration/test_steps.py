@@ -10,7 +10,7 @@ import pytest
 
 from agentburst.adapters.llm.fake import ScriptedChatModel
 from agentburst.domain.models import RunStatus
-from tests.conftest import Client, sse
+from tests.conftest import Client, not_in_workflows, sse
 from tests.integration.test_api import make_agent
 from tests.integration.test_runs import resume, sent, start_send
 
@@ -42,6 +42,7 @@ async def test_the_answer_and_its_limits_stay_the_same(api: Client, user: str, q
     assert await said(api, user, question, **limits) == at_once
 
 
+@not_in_workflows
 async def test_every_step_is_claimed(api: Client, user: str, one_at_a_time: None, monkeypatch: pytest.MonkeyPatch) -> None:
     runs, after = api.c.runs, []
     release = runs._release
@@ -58,6 +59,7 @@ async def test_every_step_is_claimed(api: Client, user: str, one_at_a_time: None
     assert after[1] == "model" and sent(api, user) == before + 1
 
 
+@not_in_workflows
 async def test_a_run_can_be_cancelled_between_two_steps(api: Client, user: str, one_at_a_time: None, monkeypatch: pytest.MonkeyPatch) -> None:
     release = api.c.runs._release
 

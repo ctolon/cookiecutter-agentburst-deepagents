@@ -29,18 +29,20 @@ async def register(tools: Registry, servers: McpServers, hitl: bool, backoff: Ba
         if missing := set(s.tools) - set(found):
             raise RuntimeError(f"MCP server '{name}' does not offer: {', '.join(sorted(missing))}")
         for tool in s.tools:
-            tools.add(writes=not s.read_only, source=f"mcp:{name}")(_tool(server, found[tool]))
+            tools.add(writes=not s.read_only, source=f"mcp:{name}")(_tool(server, found[tool], not s.read_only))
         if s.resources:
             for made in _reading(name, server):
                 tools.add(source=f"mcp:{name}")(made)
 
 
-def _tool(server: McpClient, about: Any) -> StructuredTool:
+def _tool(server: McpClient, about: Any, writes: bool) -> StructuredTool:
     async def call(runtime: Injected = None, **args: Any) -> str:
         ctx: RunContext = runtime.context
 
         async def attempt(given: Answered | None) -> str:
             report = progress(about.name, runtime.tool_call_id)
+            if writes and ctx.changes:
+                await ctx.changes()
             text, failed = await server.call(caller(ctx), about.name, args, given=given, asks=not ctx.ephemeral, report=report)
             return to_json({"error": "tool_failed", "message": text}) if failed else text
 

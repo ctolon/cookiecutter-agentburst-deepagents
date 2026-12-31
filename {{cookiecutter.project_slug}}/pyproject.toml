@@ -20,6 +20,7 @@ dependencies = [
   "a2a-sdk[http-server]>=1.4.1,<2",
 #% endif
   "croniter>=8.0.1",
+  "jsonschema>=4.26,<5",
 #% if cookiecutter.schedules
   "tzdata",
 #% endif
@@ -64,7 +65,7 @@ kafka = ["aiokafka>=0.15"]
 rabbitmq = ["aio-pika>=10.2"]
 #% endif
 #% if cookiecutter.queue == "temporal" or cookiecutter.all_adapters
-temporal = ["temporalio>=1.38,<2"]
+temporal = ["temporalio>=1.38,<2", "temporalio-deepagents>=0.1,<0.2"]
 #% endif
 #% if cookiecutter.queue == "sqs" or cookiecutter.all_adapters
 sqs = ["boto3>=1.40"]
@@ -206,6 +207,13 @@ build-backend = "hatchling.build"
 [tool.hatch.build.targets.wheel]
 packages = ["src/agentburst"]
 
+#% if cookiecutter.queue == "temporal" or cookiecutter.all_adapters
+[tool.uv]
+# temporalio-deepagents 0.1 asks for langsmith<0.15 and deepagents for a later one. The plugin uses only
+# `set_runtime_overrides`, which later versions still have. Delete this line once the plugin allows them.
+override-dependencies = ["langsmith>=0.18.3"]
+
+#% endif
 [tool.uv.audit]
 # Findings without a fix that do not reach this project. They come back when there is a fix.
 ignore-until-fixed = [

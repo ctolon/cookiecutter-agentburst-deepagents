@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from datetime import date
+from collections.abc import Callable, Mapping
+from datetime import date{% if cookiecutter.schedules %}, datetime{% endif %}
 from typing import Any
+#% if cookiecutter.schedules
+from uuid import NAMESPACE_OID, uuid5
+#% endif
 
 from langchain.tools import ToolRuntime
 from langchain_core.tools import StructuredTool, tool
@@ -19,10 +22,16 @@ from agentburst.application.knowledge import KnowledgeService
 #% endif
 from agentburst.application.messages import ConversationMessages
 from agentburst.application.ports import RunContext, UowFactory
+#% if cookiecutter.skills
+from agentburst.application.proposals import SkillProposals
+#% endif
 from agentburst.application.recall import RecallService
+#% if cookiecutter.schedules
+from agentburst.application.schedules import ScheduleService
+#% endif
 from agentburst.config.settings import AgentSettings, ClientTool
 from agentburst.domain.errors import ValidationFailed
-from agentburst.domain.models import CLIENT
+from agentburst.domain.models import CLIENT{% if cookiecutter.schedules %}, Principal, Scope{% endif %}
 
 #% if cookiecutter.rag
 
@@ -179,6 +188,60 @@ def register_messages(tools: Registry, messages: ConversationMessages) -> None:
         return await messages.send(runtime.context, runtime.tool_call_id or "", conversation_id, text)
 
 
+#% if cookiecutter.schedules
+def _as_user(run: RunContext) -> Principal:
+    return Principal(f"agent:{run.agent_id}", "agent", frozenset({Scope.CHAT}), run.user_id, groups=frozenset(run.groups))
+
+
+def register_schedules(tools: Registry, schedules: Callable[[], ScheduleService]) -> None:
+    @tools.add(writes=True)
+    @tool
+    async def create_schedule(task: str, runtime: ToolRuntime[RunContext], cron: str = "", at: datetime | None = None, timezone: str = "UTC") -> str:
+        """Have something done later, or again and again. Each time you get `task` as a message in a new conversation, so say in it
+        everything that is needed.
+
+        Give either `cron` (minute hour day month weekday, such as `0 9 * * 1-5`) or `at`, one time in the future.
+        `timezone` is that of the user, such as Europe/Istanbul.
+        """
+        run = runtime.context
+        id = str(uuid5(NAMESPACE_OID, f"schedule:{run.run_id}:{runtime.tool_call_id}"))  # a call that is repeated after a crash makes no second one
+        made = await schedules().create(_as_user(run), run.agent_id, cron, timezone, task, at, id)
+        return to_json({"schedule_id": made.id, "next_run_at": made.next_run_at.isoformat()})
+
+    @tools.add()
+    @tool
+    async def list_schedules(runtime: ToolRuntime[RunContext]) -> str:
+        """List what is planned for the user, with the id of each schedule."""
+        found = await schedules().list(_as_user(runtime.context), 100)
+        return to_json(
+            [{"schedule_id": s.id, "task": s.input, "cron": s.cron, "timezone": s.timezone, "enabled": s.enabled, "next_run_at": s.next_run_at.isoformat()} for s in found]
+            or {"message": "nothing is planned"}
+        )
+
+    @tools.add(writes=True)
+    @tool
+    async def cancel_schedule(schedule_id: str, runtime: ToolRuntime[RunContext]) -> str:
+        """Remove a schedule. The id comes from list_schedules."""
+        await schedules().delete(_as_user(runtime.context), schedule_id)
+        return "Removed."
+
+
+#% endif
+#% if cookiecutter.skills
+def register_proposals(tools: Registry, proposals: Callable[[], SkillProposals | None]) -> None:
+    @tools.add()
+    @tool
+    async def propose_skill(name: str, description: str, instructions: str, runtime: ToolRuntime[RunContext]) -> str:
+        """Propose a skill: instructions that you found out for a kind of task and that will help with later ones. An
+        administrator reads it first.
+
+        `description` says when to use it. `instructions` are the steps, in Markdown. No personal data and nothing about this user.
+        """
+        known = proposals()
+        return await known.propose(runtime.context, name, description, instructions) if known else "Skills cannot be proposed now."
+
+
+#% endif
 def register_questions(tools: Registry) -> None:
     @tools.add()
     @tool
@@ -188,12 +251,16 @@ def register_questions(tools: Registry) -> None:
         raise RuntimeError("answered by the user, see runtime.py")  # the run pauses before it gets here
 
 
-def register_client_tools(tools: Registry, client_tools: Mapping[str, ClientTool]) -> None:
+def client_tool(name: str, description: str, parameters: dict[str, Any]) -> StructuredTool:
     async def given(**args: Any) -> str:
         raise RuntimeError("answered by the client, see runtime.py")  # the run pauses before it gets here
 
+    return StructuredTool(name=name, description=description, args_schema=parameters, coroutine=given)
+
+
+def register_client_tools(tools: Registry, client_tools: Mapping[str, ClientTool]) -> None:
     for name, t in client_tools.items():
-        tools.add(source=CLIENT)(StructuredTool(name=name, description=t.description, args_schema=t.parameters, coroutine=given))
+        tools.add(source=CLIENT)(client_tool(name, t.description, t.parameters))
 #% if cookiecutter.web_search != "none"
 
 

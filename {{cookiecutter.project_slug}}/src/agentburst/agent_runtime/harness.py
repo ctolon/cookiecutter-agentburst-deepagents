@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+#% if cookiecutter.rag and cookiecutter.sandbox != "none"
+import posixpath
+#% endif
 from collections.abc import Callable
 from typing import Any, cast
 
@@ -23,12 +26,19 @@ from langchain.agents.middleware import (
     AgentMiddleware,
     ClearToolUsesEdit,
     ContextEditingMiddleware,
+    ModelResponse,
     ModelCallLimitMiddleware,
     TodoListMiddleware,
     ToolCallLimitMiddleware,
     ToolSearchMiddleware,
 )
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+#% if cookiecutter.rag and cookiecutter.sandbox != "none"
+from langchain_core.tools import StructuredTool
+#% endif
+#% if cookiecutter.rag
+from langgraph.runtime import get_runtime
+#% endif
 
 #% if cookiecutter.sandbox != "none"
 from agentburst.agent_runtime.commands import refusal
@@ -40,8 +50,14 @@ from agentburst.agent_runtime.approvals import Approvals
 #% endif
 from agentburst.agent_runtime.config import AgentConfig
 from agentburst.agent_runtime.context import KNOWLEDGE, NOTES, ContextBuilder, Wanted
+from agentburst.agent_runtime.decisions import ChatDecisions
+#% if cookiecutter.rag
+from agentburst.agent_runtime.folders import KeptFolder
+#% endif
 from agentburst.agent_runtime.guardrails import GuardrailMiddleware
+from agentburst.agent_runtime.flows import FLOW, NOT_WITH_FLOW
 from agentburst.agent_runtime.instructions import Instructions
+from agentburst.agent_runtime.outside import outside
 from agentburst.agent_runtime.parallel import slot
 #% if cookiecutter.code_interpreter in ["javascript", "both"]
 from agentburst.agent_runtime.parallel import started_subagents
@@ -53,12 +69,20 @@ from agentburst.agent_runtime.python_code import PythonCode
 #% if cookiecutter.skills and cookiecutter.sandbox != "none"
 #% endif
 from agentburst.agent_runtime.tools.base import Registry, retried, to_json
+#% if cookiecutter.rag
+from agentburst.application.artifacts import ARTIFACTS
+from agentburst.application.artifacts import KNOWLEDGE as KNOWLEDGE_FILES
+from agentburst.application.ports import RunContext
+#% endif
 from agentburst.config.settings import Backoff, Settings
 from agentburst.domain.errors import ValidationFailed
+from agentburst.domain.schemas import misfit
 
 MEMORY_FILE = "/memories/AGENTS.md"
 READ_TOOLS = ["ls", "read_file", "glob", "grep"]
 WRITE_TOOLS = ["write_file", "edit_file", "delete"]
+HARNESS_TOOLS = frozenset({*READ_TOOLS, *WRITE_TOOLS, "execute", "task", "write_todos", "run_python", "eval", "start_async_task"})
+"""What an agent may have besides the registered tools."""
 
 SAME_CALL = "You already made this call several times with the same arguments. Change your approach, or tell the user what is blocking you."
 
@@ -83,6 +107,28 @@ class MemoryFiles(StoreBackend):
             return WriteResult(error=f"Error: {e}")
 
 
+#% if cookiecutter.rag and cookiecutter.sandbox != "none"
+class KeepFiles(AgentMiddleware[Any, Any, Any]):
+    """The tool `keep_file`, which hands files from the sandbox to the user."""
+
+    def __init__(self, backend: Any) -> None:
+        super().__init__()
+
+        async def keep_file(path: str, name: str = "") -> str:
+            """Give the user a file from the sandbox, such as a chart or a document: copies it to /artifacts, where they can download it.
+            `name` is what it is called there; its own name when empty.
+            """
+            target = posixpath.join(ARTIFACTS, posixpath.normpath(f"/{name or posixpath.basename(path)}").lstrip("/"))
+            found = (await backend.adownload_files([path]))[0]
+            if found.error or found.content is None:
+                return f"Not kept: {found.error}"
+            done = (await backend.aupload_files([(target, found.content)]))[0]
+            return f"Not kept: {done.error}" if done.error else f"Kept as {target}"
+
+        self.tools = [StructuredTool.from_function(coroutine=keep_file)]
+
+
+#% endif
 class PromptMiddleware(AgentMiddleware[Any, Any, Any]):
     """Fills in the agent's prompt. Done for every request, because a graph outlives the day and serves many users."""
 
@@ -132,11 +178,28 @@ class ContextMiddleware(AgentMiddleware[Any, Any, Any]):
 
     async def awrap_model_call(self, request: Any, handler: Any) -> Any:
         question = next((m.text for m in reversed(request.messages) if isinstance(m, HumanMessage)), "")
-        added = await self._builder.build(self._names, Wanted(request.runtime.context, question))
+        wanted = Wanted(request.runtime.context, question)
+        added = await outside("context", str, lambda: self._builder.build(self._names, wanted))
         if added:
             current = request.system_message.text if request.system_message else ""
             request = request.override(system_message=SystemMessage(f"{current}\n\n{added}"))
         return await handler(request)
+
+
+class FollowSchema(AgentMiddleware[Any, Any, Any]):
+    """Sends an answer back that does not follow the schema of the request. LangChain takes any arguments for a JSON Schema."""
+
+    def __init__(self, schema: dict[str, Any]) -> None:
+        super().__init__()
+        self._schema = schema
+
+    async def awrap_model_call(self, request: Any, handler: Any) -> Any:
+        response = await handler(request)
+        if response.structured_response is None or not (wrong := misfit(self._schema, response.structured_response)):
+            return response
+        text = f"The answer does not follow the schema. {wrong}"
+        told: list[Any] = [m.model_copy(update={"content": text, "status": "error"}) if isinstance(m, ToolMessage) else m for m in response.result]
+        return ModelResponse(result=told, structured_response=None)
 
 
 class RetryTools(AgentMiddleware[Any, Any, Any]):
@@ -230,6 +293,9 @@ class Harness:
     ) -> None:
         self._s, self._tools, self._model, self.context = settings, tools, model, context
         self._sandbox, self._library = sandbox, skills
+        self.folders: Any = None  # those kept elsewhere, see application/artifacts.py
+        self.kept_here: Callable[[Any], Any] = lambda middleware: middleware  # for one that keeps something in this process
+        self.last: Callable[[], list[Any]] = list  # goes around the guards, see durable.py
         self.approvals = Approvals(settings.features.hitl, settings.hitl, tools)
         self.instructions = Instructions(settings.agents)
 
@@ -241,9 +307,9 @@ class Harness:
     def check(self, c: AgentConfig) -> None:
         """Refuse names that do not exist here, with the ones that do."""
         used = {t for ts in [c.tools, *(s.tools for s in c.subagents)] for t in ts}
-        models = {x for x in [c.model, c.summary_model, *c.fallback_models, *(s.model for s in c.subagents)] if x}
+        models = {x for x in [c.model, c.summary_model, c.judge_model, *c.routes, *c.fallback_models, *(s.model for s in c.subagents)] if x}
         known: list[tuple[str, set[str], Any]] = [
-            ("tools", used, self._tools),
+            ("tools", used | {*c.judge_calls} - HARNESS_TOOLS, self._tools),
             ("models", models, self._s.llm.models),
             ("plugins", set(c.plugins), PLUGINS),
             ("context sources", set(c.context), self.context.names),
@@ -269,16 +335,25 @@ class Harness:
         if c.delegation_scripts:
             # A script starts them again after a crash, and nobody can be asked in the middle of it.
             theirs = {t for s in c.subagents for t in s.tools} | (set(c.tools) if c.general_purpose_subagent else set())
-            if no_good := sorted(t for t in theirs if self.approvals.asks(t, own=c.approvals, exposed=True) or self._tools[t].writes or t in LASTING):
+            if no_good := sorted(t for t in theirs if self.approvals.asks(t, own=c.approvals, exposed=True) or self._tools.acts(t) or self._tools.reach([t]) & LASTING):
                 raise ValidationFailed(f"with delegation_scripts, subagents cannot have tools that write or ask: {', '.join(no_good)}")
         #% endif
+        if c.flow:
+            if c.flow not in self._tools or self._tools[c.flow].source != FLOW:
+                raise ValidationFailed(f"unknown or disabled flow: {c.flow}", available=sorted(n for n, t in self._tools.items() if t.source == FLOW))
+            if no_good := [k for k in NOT_WITH_FLOW if getattr(c, k)]:
+                raise ValidationFailed(f"an agent that is a flow decides nothing itself, so it cannot have: {', '.join(no_good)}")
         names = [s.name for s in c.subagents] + ["general-purpose"] * c.general_purpose_subagent
         if len(set(names)) != len(names):
             raise ValidationFailed("subagent names must be unique")
 
+    def rendered(self, prompt: str, user_id: str) -> str:
+        text = self.instructions.compose(prompt)
+        return self.instructions.render(text, user_id) if self.instructions.is_template(text) else text
+
     # --- files ---
 
-    def backend(self, c: AgentConfig) -> Any:
+    def backend(self, c: AgentConfig, ephemeral: bool = False) -> Any:
         default: Any = StateBackend()
         #% if cookiecutter.sandbox != "none"
         if c.sandbox:
@@ -288,6 +363,15 @@ class Harness:
             #% endif
         #% endif
         routes: dict[str, Any] = {}
+        #% if cookiecutter.rag
+        if folders := self.folders:
+            strangers = self.approvals.watched and self.approvals.exposes("search_knowledge")
+
+            def kept(name: str) -> KeptFolder:
+                return KeptFolder(name, lambda: folders(c, get_runtime(RunContext).context, strangers)[name])
+
+            routes |= {f"{name}/": kept(name) for name, on in ((ARTIFACTS, c.artifacts and not ephemeral), (KNOWLEDGE_FILES, c.knowledge_files)) if on}
+        #% endif
         if c.files == "persistent":
             routes["/memories/"] = MemoryFiles(namespace=lambda rt: files_namespace(rt.context.user_id))
         #% if cookiecutter.skills
@@ -299,6 +383,10 @@ class Harness:
     @staticmethod
     def permissions(c: AgentConfig) -> list[FilesystemPermission]:
         rules = [FilesystemPermission(list(p.operations), p.paths, p.mode) for p in c.file_permissions]
+        #% if cookiecutter.rag
+        if c.knowledge_files:
+            rules.insert(0, FilesystemPermission(["write"], [f"{KNOWLEDGE_FILES}/**"], "deny"))
+        #% endif
         #% if cookiecutter.skills
         if Harness._skills(c):
             rules.insert(0, FilesystemPermission(["write"], ["/skills/**"], "deny"))
@@ -318,7 +406,7 @@ class Harness:
     #% endif
     # --- middleware ---
 
-    def middleware(self, c: AgentConfig, model: Any, backend: Any, template: str, *, main: bool = True) -> list[Any]:
+    def middleware(self, c: AgentConfig, model: Any, backend: Any, template: str, *, main: bool = True, ephemeral: bool = False) -> list[Any]:
         """The first entry is the outermost. An entry with the name of a deepagents default replaces that default."""
         file_tools: list[Any] = ["read_file"] if c.files == "none" else [*READ_TOOLS, *WRITE_TOOLS]
         #% if cookiecutter.sandbox != "none"
@@ -336,6 +424,10 @@ class Harness:
         ]
         if self.approvals.watched:
             stack.append(NoteStrangers(self.approvals))
+        #% if cookiecutter.rag and cookiecutter.sandbox != "none"
+        if c.sandbox and c.artifacts and not ephemeral:
+            stack.append(KeepFiles(backend))
+        #% endif
         #% if cookiecutter.sandbox != "none"
         if c.allowed_commands or c.denied_commands:
             stack.append(CommandRulesMiddleware(c.allowed_commands, c.denied_commands))
@@ -348,7 +440,7 @@ class Harness:
         if c.clear_tool_results_at_tokens:
             edit = ClearToolUsesEdit(trigger=c.clear_tool_results_at_tokens, keep=shared.keep_tool_results)
             stack.append(ContextEditingMiddleware(edits=[edit]))
-        reading = [n for n, t in self._tools.items() if not t.writes]
+        reading = [n for n in self._tools if not self._tools.acts(n)]
         if c.tool_retries and reading:
             stack.append(RetryTools(reading, c.tool_retries, self._s.retries.tools))
         if c.planning:
@@ -364,12 +456,11 @@ class Harness:
             # Code may not call tools: that would get around the user's approval. With delegation_scripts it may start
             # subagents, and `check` lets none of those have a tool that needs one.
             most = c.max_parallel_delegations or shared.max_parallel_delegations or c.max_delegations
-            stack.append(
-                CodeInterpreterMiddleware(
-                    ptc=None, subagents=main and c.delegation_scripts, max_subagent_concurrency=most,
-                    timeout=shared.code_seconds, memory_limit=shared.code_memory_mb * 2**20, max_result_chars=shared.code_output
-                )
+            code = CodeInterpreterMiddleware(
+                ptc=None, subagents=main and c.delegation_scripts, max_subagent_concurrency=most,
+                timeout=shared.code_seconds, memory_limit=shared.code_memory_mb * 2**20, max_result_chars=shared.code_output
             )
+            stack.append(self.kept_here(code))
         if c.delegation_scripts and not main:
             stack.append(CountDelegations(c.max_delegations))
         #% endif
@@ -384,7 +475,18 @@ class Harness:
                 stack.append(asked)
             if c.rubric:
                 stack.append(RubricMiddleware(model=model, max_iterations=c.max_revisions))
+        if c.judge_calls or (main and c.routes):
+            from langchain.agents.middleware import AutoModeMiddleware, ModelChoice, ModelRouterMiddleware
+
+            decide = ChatDecisions(model=c.judge_model or c.model or "default", chat=self._model(c, c.judge_model) if c.judge_model else model)
+            if c.judge_calls:
+                own: dict[str, Any] = {"instructions": c.judge_question} if c.judge_question else {}
+                stack.append(AutoModeMiddleware(tools=c.judge_calls, classifier=decide, **own))
+            if main and c.routes:
+                choices = {name: ModelChoice(model=self._model(c, name), criteria=about) for name, about in c.routes.items()}
+                stack.append(ModelRouterMiddleware(choices=choices, instructions="Choose the least costly model that suits the task.", classifier=decide))
         stack += [PLUGINS[name]() for name in c.plugins]
+        stack += self.last()
         if self._s.features.guardrails:
             # Innermost: nobody else sees unredacted results, and a refused request still ends the others properly.
             stack.append(GuardrailMiddleware())

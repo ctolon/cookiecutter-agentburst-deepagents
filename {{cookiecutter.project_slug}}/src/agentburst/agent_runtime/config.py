@@ -65,6 +65,9 @@ class AgentConfig(BaseModel):
         description="How much `model` and `fallback_models` think before they answer. They must support it, and max_tokens must leave room",
     )
     tools: list[str] = Field(default=[], description="Names of tools")
+    flow: str | None = Field(
+        default=None, description="Name of a graph flow that answers in place of the model. system_prompt and the model settings then count for the steps that ask the model"
+    )
     knowledge_base_ids: list[str] = Field(default=[], description="Where `search_knowledge` looks")
     #% if cookiecutter.rag
     knowledge: KnowledgeUse = Field(default=KnowledgeUse(), description="How it looks there")
@@ -96,6 +99,14 @@ class AgentConfig(BaseModel):
         default="none",
         description="scratch: files that live with the conversation. persistent: also /memories/, kept per user",
     )
+    #% if cookiecutter.rag
+    artifacts: bool = Field(
+        default=False, description="Adds /artifacts, for files that are results: they are in the file storage, and the user can list and download them. Needs files{% if cookiecutter.sandbox != "none" %} or the sandbox{% endif %}"
+    )
+    knowledge_files: bool = Field(
+        default=False, description="Adds /knowledge, which holds the documents of knowledge_base_ids as text that can only be read. Needs files{% if cookiecutter.sandbox != "none" %} or the sandbox{% endif %}"
+    )
+    #% endif
     file_permissions: list[FilePermission] = Field(default=[], description="Which paths may be read and written")
     approvals: dict[str, Literal["ask", "skip"]] = Field(
         default={}, description="By tool name or pattern, as in hitl.tools: ask for more calls, or skip some if hitl.agents_may_skip allows it"
@@ -142,6 +153,12 @@ class AgentConfig(BaseModel):
     )
     tool_search: bool = Field(default=False, description="For many tools: the agent looks up the ones it needs")
 
+    # --- optional parts, see docs/harness.md ---
+    judge_model: str | None = Field(default=None, description="Name from llm.models for the judge and the router below; the agent's own model when empty")
+    judge_calls: list[str] = Field(default=[], description="Tools whose calls a second model checks first; it blocks the risky ones. Comes after the user's approval and does not replace it")
+    judge_question: str | None = Field(default=None, max_length=2000, description="What the second model is asked, so that yes means block; a general question about risk when empty")
+    routes: dict[str, str] = Field(default={}, description="Models to choose from for each answer: name from llm.models and when to take it")
+
     # --- limits ---
     max_model_calls: int = Field(default=25, ge=1, le=100, description="In one run")
     max_tool_calls: int = Field(default=25, ge=1, le=100, description="In one run")
@@ -153,6 +170,10 @@ class AgentConfig(BaseModel):
 
     @model_validator(mode="after")
     def _consistent(self) -> AgentConfig:
+        #% if cookiecutter.rag
+        if (self.artifacts or self.knowledge_files) and self.files == "none"{% if cookiecutter.sandbox != "none" %} and not self.sandbox{% endif %}:
+            raise ValueError("artifacts and knowledge_files need files{% if cookiecutter.sandbox != "none" %} or the sandbox{% endif %}")
+        #% endif
         if self.long_term_memory and self.files != "persistent":
             raise ValueError("long_term_memory needs files: persistent")
         #% if cookiecutter.code_interpreter in ["javascript", "both"]
