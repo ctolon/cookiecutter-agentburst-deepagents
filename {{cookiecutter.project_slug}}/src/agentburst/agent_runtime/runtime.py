@@ -34,13 +34,14 @@ from agentburst.agent_runtime.approvals import Approvals, of_client
 from agentburst.agent_runtime.approvals import CHANGES, SHELL
 from agentburst.agent_runtime.config import AgentConfig, FilePermission
 from agentburst.agent_runtime.budget import Budget, budget_of, current_budget
-from agentburst.agent_runtime.flows import Asking, FlowModel, current_asking
+from agentburst.agent_runtime.flows.base import FlowsOfRuntime
+from agentburst.agent_runtime.flows.steps import Asking, FlowModel, current_asking
 from agentburst.agent_runtime.outside import building_inside, outside
 from agentburst.agent_runtime.parallel import current_slots, slots, started_subagents
 from agentburst.agent_runtime.forwarding import current_run
 from agentburst.agent_runtime.context import ContextBuilder
 from agentburst.agent_runtime.guards import Guards, RunGuard, current_guard
-from agentburst.agent_runtime.harness import MEMORY_FILE, FollowSchema, Harness, files_namespace
+from agentburst.agent_runtime.harness import MEMORY_FILE, FollowSchema, Harness, files_namespace, refused
 from agentburst.agent_runtime.images import Images, current_images, refuse_hidden
 from agentburst.agent_runtime.model import PROVIDER, GuardedChatModel, current_vault, kept_reasoning
 from agentburst.agent_runtime.tools.base import Registry
@@ -94,7 +95,7 @@ def _content(value: Any) -> str:
     return "\n".join(value) if isinstance(value, list) else str(value or "")
 
 
-class DeepAgentRuntime:
+class DeepAgentRuntime(FlowsOfRuntime):
     def __init__(
         self,
         settings: Settings,
@@ -254,11 +255,9 @@ class DeepAgentRuntime:
 
         def when(request: Any) -> bool:
             call = request.tool_call
-            return rules.asks(call["name"], call["args"], own, exposed=request.runtime.context.exposure.seen)
+            return not refused(request.state, call["id"]) and rules.asks(call["name"], call["args"], own, exposed=request.runtime.context.exposure.seen)
 
-        interrupt_on: dict[str, Any] = {name: {"allowed_decisions": rules.terms(name)[0]} for name in asking}
-        if SHELL in asking:
-            interrupt_on[SHELL]["when"] = when
+        interrupt_on: dict[str, Any] = {name: {"allowed_decisions": rules.terms(name)[0], "when": when} for name in asking}
         if rules.watched and not ephemeral:  # these ask once the conversation has read text of strangers
             for name in ({n for n in self._tools if rules.asks(n, own=own, exposed=True)} | CHANGES) - asking:
                 interrupt_on[name] = {"allowed_decisions": rules.terms(name)[0], "when": when}
@@ -345,7 +344,7 @@ class DeepAgentRuntime:
             PendingAction(i.id, n, a["name"], a["args"])
             for i in state.interrupts
             if isinstance(i.value, dict)
-            for n, a in enumerate(i.value.get("action_requests", []))
+            for n, a in enumerate(i.value.get("action_requests", []), i.value.get("first", 0))
         ]
         schema = config.get("response_schema")
         output = next(
@@ -428,9 +427,9 @@ class DeepAgentRuntime:
         if decisions:
             asked = {i.id: i.value for i in (await self._graph(config, run.ephemeral).aget_state(self._at(run.thread_id))).interrupts}
             resumed = {
-                i: {"decisions": ds, "asked": asked[i]["asked"], "pause": asked[i]["pause"]}
-                if "pause" in asked.get(i, {})  # a question of an MCP server, see tools/mcp.py
-                else {"decisions": [self._answer(d) for d in ds], **{k: asked[i][k] for k in ("asked", "thought") if k in asked.get(i, {})}}
+                i: {"decisions": ds, **{k: asked[i][k] for k in ("asked", "pause") if k in asked[i]}}
+                if "asked" in asked.get(i, {})  # a flow, or a question of an MCP server: see flows/steps.py and tools/mcp.py
+                else {"decisions": [self._answer(d) for d in ds]}
                 for i, ds in decisions.items()
             }
             return Command(resume=resumed)
@@ -481,6 +480,7 @@ class DeepAgentRuntime:
             "attempt": ctx.attempt,
             "groups": ctx.groups,
             "exposed": ctx.exposure.seen,
+            "flow": dict(ctx.flow) if ctx.flow else None,
             "used": run.usage,
             "config": found.config,
             "data": self.durable.packed(data),
@@ -498,7 +498,7 @@ class DeepAgentRuntime:
         ctx = RunContext(
             run_id, about["thread_id"], about["user_id"], about["agent_id"], begun["attempt"], about["ephemeral"],
             tuple(config.get("knowledge_base_ids", ())), config.get("knowledge") or {},
-            approvals=config.get("approvals", {}), groups=tuple(begun["groups"]), lasting=True,
+            approvals=config.get("approvals", {}), groups=tuple(begun["groups"]), lasting=True, flow=begun.get("flow"),
             exposure=Exposure(begun["exposed"], lambda: outside("exposure", None, note)),
         )  # fmt: skip
         live = self.durable.Live(report, begun["used"])

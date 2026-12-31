@@ -55,7 +55,7 @@ from agentburst.agent_runtime.decisions import ChatDecisions
 from agentburst.agent_runtime.folders import KeptFolder
 #% endif
 from agentburst.agent_runtime.guardrails import GuardrailMiddleware
-from agentburst.agent_runtime.flows import FLOW, NOT_WITH_FLOW
+from agentburst.agent_runtime.flows.base import FLOW, NOT_WITH_FLOW, begun
 from agentburst.agent_runtime.instructions import Instructions
 from agentburst.agent_runtime.outside import outside
 from agentburst.agent_runtime.parallel import slot
@@ -212,6 +212,29 @@ class RetryTools(AgentMiddleware[Any, Any, Any]):
 
     async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
         return await retried(lambda: handler(request), self._retries if request.tool_call["name"] in self._names else 0, self._backoff)
+
+
+REFUSED = "refused_calls"
+
+
+class AskLess(AgentMiddleware[Any, Any]):
+    """Does not ask the user about a call that would be refused, because an earlier one with the same target is not settled."""
+
+    def __init__(self, approvals: Approvals) -> None:
+        super().__init__()
+        self._approvals = approvals
+
+    async def awrap_model_call(self, request: Any, handler: Any) -> Any:
+        response = await handler(request)
+        for m in response.result:
+            if isinstance(m, AIMessage) and (refused := await self._approvals.hopeless((c["id"] or "", c["name"], c["args"]) for c in m.tool_calls)):
+                m.additional_kwargs[REFUSED] = refused  # with the message, so that another process knows it too
+        return response
+
+
+def refused(state: Any, call_id: str) -> bool:
+    last = next((m for m in reversed(state["messages"]) if isinstance(m, AIMessage)), None)
+    return last is not None and call_id in last.additional_kwargs.get(REFUSED, ())
 
 
 class NoteStrangers(AgentMiddleware[Any, Any, Any]):
@@ -422,6 +445,8 @@ class Harness:
             ToolCalls(run_limit=c.max_tool_calls),
             StopLoopsMiddleware(c.max_same_calls),
         ]
+        if not ephemeral:
+            stack.append(AskLess(self.approvals))
         if self.approvals.watched:
             stack.append(NoteStrangers(self.approvals))
         #% if cookiecutter.rag and cookiecutter.sandbox != "none"
@@ -481,7 +506,16 @@ class Harness:
             decide = ChatDecisions(model=c.judge_model or c.model or "default", chat=self._model(c, c.judge_model) if c.judge_model else model)
             if c.judge_calls:
                 own: dict[str, Any] = {"instructions": c.judge_question} if c.judge_question else {}
-                stack.append(AutoModeMiddleware(tools=c.judge_calls, classifier=decide, **own))
+                tools = self._tools
+
+                class Judge(AutoModeMiddleware):
+                    async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
+                        call = request.tool_call
+                        if await begun(tools, request.runtime.context, call["name"], call["id"]):
+                            return await handler(request)
+                        return await super().awrap_tool_call(request, handler)
+
+                stack.append(Judge(tools=c.judge_calls, classifier=decide, **own))
             if main and c.routes:
                 choices = {name: ModelChoice(model=self._model(c, name), criteria=about) for name, about in c.routes.items()}
                 stack.append(ModelRouterMiddleware(choices=choices, instructions="Choose the least costly model that suits the task.", classifier=decide))

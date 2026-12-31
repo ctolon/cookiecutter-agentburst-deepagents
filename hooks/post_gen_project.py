@@ -53,7 +53,7 @@ remove({{ cookiecutter.jwt_auth }}, *(f"{SRC}/adapters/auth/{x}.py" for x in ("j
 remove({{ cookiecutter.openai_api }}, f"{SRC}/api/routers/openai.py", f"{SRC}/api/routers/responses.py", f"{INTEGRATION}/test_openai.py")
 remove({{ cookiecutter.ag_ui }}, f"{SRC}/api/routers/agui.py", f"{INTEGRATION}/test_agui.py")
 remove({{ cookiecutter.a2a }}, f"{SRC}/api/routers/a2a.py", f"{SRC}/agent_runtime/tools/a2a.py", f"{INTEGRATION}/test_a2a.py")
-remove({{ cookiecutter.mcp }}, f"{INTEGRATION}/test_mcp.py", f"{SRC}/adapters/mcp", f"{SRC}/api/routers/mcp.py", f"{SRC}/agent_runtime/tools/mcp.py")
+remove({{ cookiecutter.mcp }}, f"{INTEGRATION}/test_mcp.py", f"{INTEGRATION}/test_mcp_writes.py", f"{SRC}/adapters/mcp", f"{SRC}/api/routers/mcp.py", f"{SRC}/agent_runtime/tools/mcp.py")
 remove({{ cookiecutter.playground }}, f"{SRC}/playground", f"{SRC}/chat.py", f"{INTEGRATION}/test_playground.py", f"{INTEGRATION}/test_chat.py")
 WEB_SEARCH = "{{ cookiecutter.web_search }}"
 remove({{ cookiecutter.mcp_server }}, f"{SRC}/api/routers/mcp_server.py", f"{INTEGRATION}/test_mcp_server.py")

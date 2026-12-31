@@ -19,8 +19,10 @@ from agentburst.adapters.files import TEMPORARY, write_file
 from agentburst.adapters.persistence.agent_folder import SEALED, AgentFolder
 from agentburst.adapters.persistence.crypto import Cipher
 from agentburst.adapters.persistence.checkpoint_folder import renewed
-from agentburst.adapters.persistence.checkpoints import STATE_FILE, renew
+from agentburst.adapters.persistence.checkpoints import STATE_FILE
 from agentburst.adapters.persistence.dialect import beside, is_sqlite, make_engine
+from agentburst.adapters.persistence.flow_checkpoints import rotate_flows
+from agentburst.adapters.persistence.langgraph_state import renewed_tables
 from agentburst.adapters.persistence.tables import metadata
 #% if cookiecutter.rag
 from agentburst.adapters.persistence.tables import artifacts, files
@@ -51,6 +53,8 @@ async def rotate(s: Settings, engine: AsyncEngine, cipher: Cipher, storage: Any 
         yield "files of agents", await asyncio.to_thread(_files, root / "agents", _agent_file(cipher))
     if s.persistence.checkpoints == "filesystem":
         yield "steps of conversations", await asyncio.to_thread(_files, root / "checkpoints", lambda _, data: renewed(data, cipher))
+    async for name, done in rotate_flows(s, cipher):
+        yield name, done
     async for name, done in _langgraph(s.database.url.get_secret_value(), cipher):
         yield name, done
     if (own := root / STATE_FILE).exists():
@@ -117,24 +121,8 @@ async def _langgraph(url: str, cipher: Cipher, own: bool = False) -> AsyncIterat
     if lite and not await asyncio.to_thread(Path(place.removeprefix("sqlite:///")).exists):
         return  # the steps are somewhere else
     engine = make_engine(place, 1)
-    step = ["thread_id", "checkpoint_ns", "checkpoint_id"]
-    places = (
-        [("checkpoints", step, "checkpoint"), ("writes", [*step, "task_id", "idx"], "value")]
-        if lite
-        else [("checkpoint_blobs", [*step[:2], "channel", "version"], "blob"), ("checkpoint_writes", [*step, "task_id", "idx"], "blob")]
-    )
     try:
-        for name, key, content in places:
-            table = sa.table(name, *(sa.column(k) for k in key), sa.column("type", sa.Text), sa.column(content, sa.LargeBinary))
-            kind, value = table.c.type, table.c[content]
-            query = sa.select(table).where(kind.not_like(f"%+{cipher.name}"), kind != "empty", value.is_not(None)).limit(BATCH)
-            done = 0
-            while rows := await _all(engine, query):
-                async with engine.begin() as c:
-                    for r in rows:
-                        new_kind, new = renew(r["type"], bytes(r[content]), cipher)
-                        change = sa.update(table).where(*(table.c[k] == r[k] for k in key), kind == r["type"]).values({"type": new_kind, content: new})
-                        done += (await c.execute(change)).rowcount
+        async for name, done in renewed_tables(engine, cipher, lite):
             yield name, done
         table = sa.table("store", sa.column("prefix"), sa.column("key"), sa.column("value", sa.JSON().with_variant(JSONB(), "postgresql")))
         sealed, done, last = table.c.value["sealed"].as_string(), 0, ("", "")

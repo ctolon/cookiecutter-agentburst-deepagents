@@ -22,6 +22,7 @@ from langchain_core.runnables import RunnableBinding
 
 from agentburst.config.settings import Backoff
 from agentburst.agent_runtime.budget import current_budget
+from agentburst.agent_runtime.forwarding import current_run
 from agentburst.agent_runtime.guards import StreamGuard, current_guard
 from agentburst.agent_runtime import trace
 from agentburst.agent_runtime.images import Shown, current_images
@@ -177,6 +178,10 @@ async def collected(chunks: AsyncIterator[ChatGenerationChunk]) -> ChatResult:
     return ChatResult(generations=[ChatGeneration(message=message)])
 
 
+def call_chunk(tool: str, args: dict[str, Any], id: str) -> ChatGenerationChunk:
+    return ChatGenerationChunk(message=AIMessageChunk(content="", tool_call_chunks=[{"name": tool, "args": json.dumps(args), "id": id, "index": 0, "type": "tool_call_chunk"}]))
+
+
 class GuardedChatModel(BaseChatModel):
     models: list[tuple[BaseChatModel, bool, dict[str, Any]]]
     """Models in order of preference, each with whether its input must be masked and extra request options."""
@@ -219,9 +224,22 @@ class GuardedChatModel(BaseChatModel):
     ) -> ChatResult:
         return await collected(self._astream(messages, stop, None, **kwargs))
 
+    @staticmethod
+    def _resumed(messages: list[BaseMessage], kwargs: dict[str, Any]) -> ChatGenerationChunk | None:
+        """The call of a flow that an operator lets go on, once, before the model is asked."""
+        run = current_run.get()
+        if run is None or run.flow is None or run.flow["name"] not in {tool_name(t) for t in kwargs.get("guarded_tools", [])}:
+            return None
+        if any(c["id"] == run.flow["call"] for m in messages if isinstance(m, AIMessage) for c in m.tool_calls):
+            return None
+        return call_chunk(run.flow["name"], {"request": run.flow["request"]}, run.flow["call"])
+
     async def _astream(
         self, messages: list[BaseMessage], stop: Any = None, run_manager: Any = None, **kwargs: Any
     ) -> AsyncIterator[ChatGenerationChunk]:
+        if resumed := self._resumed(messages, kwargs):
+            yield resumed
+            return
         refs = [ref for m in messages for ref in m.additional_kwargs.get("images", [])]
         position = tries = 0
         budget = current_budget.get()

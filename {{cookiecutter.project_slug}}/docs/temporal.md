@@ -90,7 +90,7 @@ The plugin wants `langsmith` below 0.15, and deepagents a later one. `override-d
 - **Your own hooks and middleware run in the workflow.** They must not read a clock, a file or a network by themselves. `await outside("name", str, call)` from `agent_runtime/outside.py` does it for them; in the other modes it simply calls.
 - **The history of a conversation** (`/v1/threads/{id}/history`) has one entry for each answer, not for each step.
 
-It does not work with `flows.save: steps`; a graph flow is one activity here, and begins again after a crash, and an application or agent that asks for it is refused.
+A graph flow is one activity here and begins again after a crash. `flows.save: steps` is refused, unless `flows.experimental_temporal_workflow: true` is set: then the flow goes on from its last saved step. It is still one activity, so Temporal shows none of its steps. Try it with your own flows before you rely on it.
 
 ### What Temporal keeps
 

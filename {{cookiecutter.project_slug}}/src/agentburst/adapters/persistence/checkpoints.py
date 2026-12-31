@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 from langgraph.checkpoint.base import BaseCheckpointSaver
-from langgraph.checkpoint.serde.encrypted import EncryptedSerializer
 from langgraph.store.base import BaseStore
 
 from agentburst.adapters.extras import needs
@@ -16,36 +15,17 @@ from agentburst.adapters.persistence.agent_folder import AgentFolder
 from agentburst.adapters.persistence.checkpoint_folder import FolderSaver
 from agentburst.adapters.persistence.crypto import Cipher
 from agentburst.adapters.persistence.dialect import beside, is_sqlite
+from agentburst.adapters.persistence.langgraph_state import postgres_saver, serializer
 from agentburst.adapters.persistence.store import EncryptedStore, FolderStore
 from agentburst.config.settings import DatabaseSettings, Settings
 
 STATE_FILE = "state.db"
 
 
-class _ForLangGraph:
-    """The type that LangGraph stores with a value then ends with the name of the key."""
-
-    def __init__(self, cipher: Cipher) -> None:
-        self._cipher = cipher
-
-    def encrypt(self, plaintext: bytes) -> tuple[str, bytes]:
-        return self._cipher.lock(plaintext)
-
-    def decrypt(self, ciphername: str, ciphertext: bytes) -> bytes:
-        return self._cipher.unlock(ciphername, ciphertext)
-
-
-def renew(kind: str, data: bytes, cipher: Cipher) -> tuple[str, bytes]:
-    """The same value and type with the current key."""
-    plain, _, name = kind.partition("+")
-    name, sealed = cipher.lock(cipher.unlock(name, data) if name else data)
-    return f"{plain}+{name}", sealed
-
-
 @asynccontextmanager
 async def open_checkpoints(s: Settings, cipher: Cipher) -> AsyncGenerator[tuple[BaseCheckpointSaver[Any], BaseStore]]:
     """Both encrypt what they write."""
-    serde = EncryptedSerializer(_ForLangGraph(cipher)) if cipher.name else None
+    serde = serializer(cipher)
     p, root = s.persistence, Path(s.persistence.path)
     used, none = (p.checkpoints, p.agent_files), nullcontext((None, None))
     async with (
@@ -83,7 +63,6 @@ async def _database(s: DatabaseSettings, serde: Any) -> AsyncGenerator[tuple[Bas
             yield both
         return
 
-    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
     from langgraph.store.postgres.aio import AsyncPostgresStore
     from psycopg.rows import dict_row
     from psycopg_pool import AsyncConnectionPool
@@ -93,4 +72,4 @@ async def _database(s: DatabaseSettings, serde: Any) -> AsyncGenerator[tuple[Bas
         kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row, "connect_timeout": s.connect_timeout},
     )  # fmt: skip
     async with pool:
-        yield AsyncPostgresSaver(pool, serde=serde), AsyncPostgresStore(pool)
+        yield postgres_saver(pool, serde), AsyncPostgresStore(pool)

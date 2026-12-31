@@ -270,3 +270,9 @@ type = "forbidden"
 source_modules = ["agentburst.api", "agentburst.worker", "agentburst.adapters", "agentburst.config"]
 forbidden_modules = ["deepagents"]
 allow_indirect_imports = true
+[[tool.importlinter.contracts]]
+name = "Steps of a flow reach other systems only through tools"
+type = "forbidden"
+source_modules = ["agentburst.agent_runtime.flows.own"]
+forbidden_modules = ["agentburst.adapters", "openai", "anthropic", "pydantic_ai", "langchain", "langchain_openai", "deepagents", "httpx", "httpx2", "requests", "aiohttp", "sqlalchemy", "psycopg", "redis", "boto3"]
+allow_indirect_imports = true
